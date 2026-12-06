@@ -15,6 +15,8 @@ from .util import PIPE_LIMIT, TS_PACKET, file_log, fmt_bytes, fmt_time, lan_ip, 
 
 STATES = ("stopped", "resolving", "waiting", "streaming", "idle", "paused",
           "noclients", "retry", "finished", "error")
+# A player has to be stuck for this long before the journal says so.
+STALL_LOG_DELAY = 3.0
 
 
 class Item:
@@ -529,18 +531,33 @@ class Stream:
         live = bool(item and (item.live or (item.resolved and item.resolved.live)))
         while not self.clients and not live and not self.recording and not self._reason:
             await asyncio.sleep(0.25)
+
         high = int(self.hub.cfg["pause_queue_kb"]) * 1024
+        low = max(high // 2, TS_PACKET * 256)
+        announced, since = False, 0.0
         while self.clients:
             alive = [c for c in self.clients.values() if not c.closed]
-            if not alive or any(c.queued_bytes < high for c in alive):
+            if not alive:
+                break
+            # Hysteresis. A paused player still pops one chunk before blocking again, so a
+            # single threshold makes the queue oscillate around it: the hold is entered and
+            # left several times a second and the journal fills with "stopped reading" /
+            # "reading again". Start holding when every queue is full, resume only once some
+            # player has drained to half.
+            if any(client.queued_bytes < (low if self.stalled else high) for client in alive):
                 break
             if not self.stalled:
                 self.stalled = True
+                since = time.monotonic()
+            elif not announced and time.monotonic() - since > STALL_LOG_DELAY:
+                # Short holds are normal on a busy network and not worth a line in the journal.
+                announced = True
                 self.log("player stopped reading (paused?) — holding, nothing is lost")
             await asyncio.sleep(0.25)
         if self.stalled:
             self.stalled = False
-            self.log("player is reading again — resuming")
+            if announced:
+                self.log("player is reading again — resuming")
 
     async def _pump(self, proc) -> None:
         """Forward ffmpeg's output, but only in whole 188-byte TS packets."""

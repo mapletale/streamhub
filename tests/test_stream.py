@@ -184,3 +184,69 @@ async def test_broken_state_record_is_skipped(cfg):
     hub = Hub(cfg, silent)
     hub.load()
     assert list(hub.streams) == [5]
+
+
+async def test_pause_hold_has_hysteresis(cfg, writer):
+    """A paused player pops one chunk before blocking again.
+
+    With a single threshold the hold was entered and left several times a second, which flooded
+    the journal with "stopped reading" / "reading again" while the stream kept playing.
+    """
+    hub = Hub(cfg, silent)
+    hub.cfg["pause_queue_kb"] = 128                     # high = 131072, low = 65536
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("u")]
+    client = Client("1.1.1.1", 1, writer)
+    client.queued_bytes = 200_000                       # full: the hold must start
+    stream.clients[client.id] = client
+
+    task = asyncio.create_task(stream._wait_room())
+    await asyncio.sleep(0.4)
+    assert stream.stalled and not task.done()
+
+    client.queued_bytes = 120_000                       # one chunk popped — below high…
+    await asyncio.sleep(0.4)
+    assert not task.done(), "resumed on a single popped chunk: the oscillation is back"
+
+    client.queued_bytes = 10_000                        # …really drained: resume
+    await asyncio.wait_for(task, 2)
+    assert not stream.stalled
+
+
+async def test_short_hold_is_not_logged(cfg, writer, monkeypatch):
+    from streamhub import stream as stream_module
+    monkeypatch.setattr(stream_module, "STALL_LOG_DELAY", 10.0)
+    messages = []
+    hub = Hub(cfg, lambda text, level="info": messages.append(text))
+    hub.cfg["pause_queue_kb"] = 128
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("u")]
+    client = Client("1.1.1.1", 1, writer)
+    client.queued_bytes = 200_000
+    stream.clients[client.id] = client
+
+    task = asyncio.create_task(stream._wait_room())
+    await asyncio.sleep(0.4)
+    client.queued_bytes = 0
+    await asyncio.wait_for(task, 2)
+    assert messages == [], f"a brief hold wrote to the journal: {messages}"
+
+
+async def test_long_hold_is_logged_once(cfg, writer, monkeypatch):
+    from streamhub import stream as stream_module
+    monkeypatch.setattr(stream_module, "STALL_LOG_DELAY", 0.2)
+    messages = []
+    hub = Hub(cfg, lambda text, level="info": messages.append(text))
+    hub.cfg["pause_queue_kb"] = 128
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("u")]
+    client = Client("1.1.1.1", 1, writer)
+    client.queued_bytes = 200_000
+    stream.clients[client.id] = client
+
+    task = asyncio.create_task(stream._wait_room())
+    await asyncio.sleep(1.5)                            # six poll cycles, one message
+    client.queued_bytes = 0
+    await asyncio.wait_for(task, 2)
+    assert len(messages) == 2, messages
+    assert "stopped reading" in messages[0] and "reading again" in messages[1]
