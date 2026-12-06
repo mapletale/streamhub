@@ -1,0 +1,186 @@
+import asyncio
+from pathlib import Path
+
+from streamhub.hub import Hub
+from streamhub.resolve import Resolved
+from streamhub.stream import Client, Item, Stream
+
+RESOLVED = Resolved(title="t", duration=60, live=False, video_url="u", audio_url=None,
+                    vcodec="avc1", height=480, fps=30, acodec="mp4a", pix_fmt="yuv420p")
+
+
+def silent(*_args, **_kwargs) -> None:
+    pass
+
+
+def test_client_queue_is_bounded(writer):
+    client = Client("1.2.3.4", 1, writer)
+    for _ in range(10):
+        client.push(b"x" * 1000, 4000)
+    assert client.queued_bytes <= 4000
+    assert client.dropped > 0
+    client.push(b"y" * 9000, 4000)  # a single oversized chunk must not loop forever
+    assert client.queued_bytes <= 9000
+
+
+async def test_queue_editing_tracks_the_cursor(cfg):
+    stream = Stream(Hub(cfg, silent), 1, "480p", "auto")
+    stream.items = [Item("u1"), Item("u2"), Item("u3")]
+    stream.current = 1
+
+    assert stream.queue_move(1, -1) == 0
+    assert stream.current == 0 and stream.items[0].url == "u2"
+
+    stream.current = 2
+    assert stream.queue_remove(0) is False     # removed before the cursor
+    assert stream.current == 1 and len(stream.items) == 2
+    assert stream.queue_remove(1) is True      # removed the current item
+    assert stream.queue_jump(0) is True
+    assert stream.queue_jump(9) is False
+
+
+async def test_skip_on_the_last_item_finishes_instead_of_looping(cfg):
+    stream = Stream(Hub(cfg, silent), 1, "480p", "auto")
+    stream.items = [Item("only")]
+    await stream.skip()
+    assert stream.state == "finished"
+    assert stream.current == 1
+
+
+async def test_seek_refuses_live(cfg):
+    stream = Stream(Hub(cfg, silent), 1, "480p", "auto")
+    stream.items = [Item("u")]
+    stream.items[0].live = True
+    assert "live" in await stream.seek(60)
+
+
+async def test_no_resolve_before_a_player_connects(cfg, writer):
+    """The bug this guards against: v5 asked yt-dlp for links while nobody was watching."""
+    hub = Hub(cfg, silent)
+    await hub.ensure_server()
+    calls = []
+
+    async def fake_resolve(url, quality, audio_only=False, log=None):
+        calls.append(url)
+        return RESOLVED
+
+    async def fake_ffmpeg(item):
+        await asyncio.sleep(5)
+        return "idle"
+
+    hub.resolve = fake_resolve
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("https://y/1")]
+    stream._run_ffmpeg = fake_ffmpeg
+    hub.streams[1] = stream
+    try:
+        await stream.start()
+        await asyncio.sleep(0.3)
+        assert calls == [] and stream.state == "waiting"
+
+        stream.clients[1] = Client("1.1.1.1", 1, writer)
+        stream.have_client.set()
+        await asyncio.sleep(0.3)
+        assert calls == ["https://y/1"]
+        assert stream.state == "streaming"
+    finally:
+        await hub.shutdown()
+
+
+async def test_recording_runs_without_viewers(cfg, writer):
+    hub = Hub(cfg, silent)
+    await hub.ensure_server()
+    calls = []
+
+    async def fake_resolve(url, quality, audio_only=False, log=None):
+        calls.append(url)
+        return RESOLVED
+
+    async def fake_ffmpeg(item):
+        await asyncio.sleep(5)
+        return "idle"
+
+    hub.resolve = fake_resolve
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("https://y/1")]
+    stream._run_ffmpeg = fake_ffmpeg
+    stream.recording = True
+    hub.streams[1] = stream
+    try:
+        await stream.start()
+        await asyncio.sleep(0.3)
+        assert calls == ["https://y/1"]          # it did not wait for a player
+        assert stream.view_state == "streaming"  # and does not claim "no players"
+    finally:
+        await hub.shutdown()
+
+
+async def test_record_target_is_created_and_sanitised(cfg):
+    hub = Hub(cfg, silent)
+    stream = Stream(hub, 2, "480p", "auto")
+    stream.recording = True
+    item = Item("u", "Weird / name: part 1")
+    target = stream._record_target(item)
+    assert target is not None
+    assert Path(target).parent == Path(cfg["record_dir"])
+    assert Path(target).suffix == ".ts"
+    assert "/" not in Path(target).name.replace(".ts", "").split("_", 2)[-1]
+    assert Path(cfg["record_dir"]).is_dir()
+
+
+async def test_snapshot_shape(cfg):
+    stream = Stream(Hub(cfg, silent), 3, "720p30", "fixed", "Name")
+    stream.items = [Item("u", "Title")]
+    snapshot = stream.snapshot()
+    for key in ("id", "name", "state", "quality", "mode", "clients", "queue", "recording", "url"):
+        assert key in snapshot
+    assert snapshot["queue"][0]["title"] == "Title"
+
+
+async def test_state_survives_a_save_load_round_trip(cfg):
+    hub = Hub(cfg, silent)
+    stream = Stream(hub, 1, "480p", "fixed", "Kept")
+    stream.items = [Item("u", "Title")]
+    stream.items[0].position = 12.5
+    stream.recording = True
+    hub.streams[1] = stream
+    hub.save(force=True)
+
+    other = Hub(cfg, silent)
+    other.load()
+    restored = other.streams[1]
+    assert restored.name == "Kept" and restored.mode == "fixed"
+    assert restored.items[0].title == "Title"
+    assert restored.items[0].position == 12.5
+    assert restored.recording is True
+
+
+async def test_state_from_the_single_file_script_is_readable(cfg):
+    """The old script wrote "err" where the package writes "error"."""
+    import json
+
+    from streamhub.util import STATE_FILE
+    STATE_FILE.write_text(json.dumps({"next_id": 2, "streams": [
+        {"id": 1, "name": "Old", "quality": 480, "mode": "auto", "cur": 1, "items": [
+            {"url": "u1", "title": "One", "pos": 5.0, "done": True, "duration": 10,
+             "live": False, "err": "yt-dlp: video unavailable"},
+            {"url": "u2", "title": "Two", "pos": 0, "done": False, "duration": None,
+             "live": False, "err": None}]}]}))
+    hub = Hub(cfg, silent)
+    hub.load()
+    stream = hub.streams[1]
+    assert stream.name == "Old" and stream.quality == "480p"
+    assert stream.items[0].error == "yt-dlp: video unavailable"
+    assert stream.items[1].title == "Two"
+    assert stream.recording is False
+
+
+async def test_broken_state_record_is_skipped(cfg):
+    import json
+
+    from streamhub.util import STATE_FILE
+    STATE_FILE.write_text(json.dumps({"streams": [{"no": "id"},
+                                                  {"id": 5, "items": [{"url": "u"}]}]}))
+    hub = Hub(cfg, silent)
+    hub.load()
+    assert list(hub.streams) == [5]

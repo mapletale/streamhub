@@ -1,0 +1,32 @@
+# StreamHub as a background service (headless: no interface, just the server).
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/streamhub.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now streamhub
+#   journalctl --user -u streamhub -f
+#
+# Streams are restored from ~/.config/streamhub/streams.json. Set autostart_restored to true
+# (and an api_token, if you want the buttons on the web page) before enabling the service.
+# For a machine that must serve without anyone logged in: loginctl enable-linger $USER
+
+[Unit]
+Description=StreamHub — LAN re-streamer for YouTube and friends
+Documentation=https://github.com/YOUR-USER/streamhub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/streamhub --headless
+Restart=on-failure
+RestartSec=5
+# yt-dlp and ffmpeg can be slow to shut down a long queue
+TimeoutStopSec=30
+# Light hardening; remove anything that gets in your way.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=default.target
