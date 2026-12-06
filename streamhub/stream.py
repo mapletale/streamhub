@@ -15,8 +15,12 @@ from .util import PIPE_LIMIT, TS_PACKET, file_log, fmt_bytes, fmt_time, lan_ip, 
 
 STATES = ("stopped", "resolving", "waiting", "streaming", "idle", "paused",
           "noclients", "retry", "finished", "error")
-# A player has to be stuck for this long before the journal says so.
+# A player has to make no progress for this long before the journal says so.
 STALL_LOG_DELAY = 3.0
+# A player is considered paused when it has accepted nothing for this long.
+IDLE_PLAYER_AFTER = 2.0
+# Window used to measure the real encoding speed, in seconds.
+SPEED_WINDOW = 12.0
 
 
 class Item:
@@ -68,6 +72,7 @@ class Client:
         self.since = time.time()
         self.sent = 0
         self.last_sent = 0
+        self.last_progress = time.monotonic()
         self.rate = 0.0
         self.dropped = 0
         self.closed = False
@@ -127,6 +132,7 @@ class Stream:
         self.retries = 0
         self.recording = False
         self.record_file: str | None = None
+        self._speed_samples: deque[tuple[float, float]] = deque(maxlen=64)
         self._reason: str | None = None
         self.progress: dict = {}
         self._run_start = 0.0
@@ -157,11 +163,38 @@ class Stream:
     def view_state(self) -> str:
         """What the interface shows: "streaming" is refined into why nothing is moving."""
         if self.state == "streaming":
-            if self.clients and self.stalled:
+            if self.clients and self.players_idle():
                 return "paused"
             if not self.clients and not self.recording:
                 return "noclients"
         return self.state
+
+    def players_idle(self, seconds: float = IDLE_PLAYER_AFTER) -> bool:
+        """True when every connected player has accepted nothing for a while.
+
+        This is what "paused" really means. A full queue is not: right after a pause ffmpeg
+        catches up in a burst, fills the queue, gets held, the player drains it and so on —
+        the pipeline cycles while the player is reading perfectly well.
+        """
+        alive = [client for client in self.clients.values() if not client.closed]
+        if not alive:
+            return False
+        now = time.monotonic()
+        return all(now - client.last_progress > seconds for client in alive)
+
+    def encode_speed(self) -> float | None:
+        """How fast we move through the content, measured over the last seconds.
+
+        ffmpeg's own ``speed`` is an average since it started, so a two-minute pause drags it
+        down to 0.1x long after everything is fine again. Samples taken while the pipeline is
+        held are dropped, because the position does not move then by design.
+        """
+        if len(self._speed_samples) < 2:
+            return None
+        (first_at, first_pos), (last_at, last_pos) = self._speed_samples[0], self._speed_samples[-1]
+        if last_at - first_at < 3.0:
+            return None
+        return (last_pos - first_pos) / (last_at - first_at)
 
     @property
     def host_count(self) -> int:
@@ -462,6 +495,7 @@ class Stream:
         file_log("  ffmpeg: " + " ".join(command))  # the full command goes to the log file only
 
         self.reset_progress()
+        self._speed_samples.clear()
         self.backlog.clear()  # the tail of the previous run belongs to a different continuity
         self._run_start, self.last_stderr, self._reason = item.position, "", None
         self.last_data = time.monotonic()
@@ -549,8 +583,11 @@ class Stream:
             if not self.stalled:
                 self.stalled = True
                 since = time.monotonic()
-            elif not announced and time.monotonic() - since > STALL_LOG_DELAY:
-                # Short holds are normal on a busy network and not worth a line in the journal.
+                self._speed_samples.clear()
+            elif (not announced and time.monotonic() - since > STALL_LOG_DELAY
+                  and self.players_idle(STALL_LOG_DELAY)):
+                # Only a player that is really not taking anything is worth a line. Holding
+                # while it keeps draining the queue is ordinary flow control, not news.
                 announced = True
                 self.log("player stopped reading (paused?) — holding, nothing is lost")
             await asyncio.sleep(0.25)
@@ -605,6 +642,12 @@ class Stream:
                 if separator and key == "out_time_us":
                     progress["out"] = max(0.0, int(value) / 1e6)
                     item.position = self._run_start + progress["out"]
+                    if not self.stalled:
+                        now = time.monotonic()
+                        self._speed_samples.append((now, item.position))
+                        while (len(self._speed_samples) > 2
+                               and now - self._speed_samples[0][0] > SPEED_WINDOW):
+                            self._speed_samples.popleft()
                 elif separator and key == "speed":
                     progress["speed"] = float(value.rstrip("x"))
                 elif separator and key == "bitrate":
@@ -713,6 +756,7 @@ class Stream:
                     writer.write(chunk)
                     await asyncio.wait_for(writer.drain(), self.hub.cfg["stall_timeout"])
                     client.sent += len(chunk)
+                    client.last_progress = time.monotonic()
             finally:
                 watcher.cancel()
         except (ConnectionError, asyncio.TimeoutError, OSError):
@@ -753,6 +797,7 @@ class Stream:
             "pos": round(item.position, 1) if item else None,
             "duration": item.duration if item else None,
             "ffmpeg": {k: v for k, v in self.progress.items() if k != "out"},
+            "speed": self.encode_speed(),
             "queue": [{"title": i.title, "url": i.url, "done": i.done, "error": i.error}
                       for i in self.items],
             "current": self.current,

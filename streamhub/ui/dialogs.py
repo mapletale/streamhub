@@ -49,20 +49,26 @@ ALT_LAYOUT = {
 
 
 def kb(key: str, action: str, description: str, show: bool = True) -> list[Binding]:
-    """One binding plus its twin on the Russian layout."""
-    out = [Binding(key, action, description, show=show)]
+    """One binding plus its twin on the Russian layout.
+
+    The description shows up in the footer, so it goes through the catalogue. Bindings are
+    class attributes, evaluated at import time — which is why the language is selected before
+    the interface package is imported (see cli.main).
+    """
+    label = t(description)
+    out = [Binding(key, action, label, show=show)]
     alternate = ALT_LAYOUT.get(key)
     if alternate:
-        out.append(Binding(alternate, action, description, show=False))
+        out.append(Binding(alternate, action, label, show=False))
     return out
 
 
 class PasteArea(TextArea):
     """Text area where Ctrl+V / Shift+Insert read the real system clipboard."""
 
-    BINDINGS = [Binding("ctrl+v", "sys_paste", "Paste"),
-                Binding("shift+insert", "sys_paste", "Paste"),
-                Binding("ctrl+shift+v", "sys_paste", "Paste")]
+    BINDINGS = [Binding("ctrl+v", "sys_paste", t("Paste")),
+                Binding("shift+insert", "sys_paste", t("Paste")),
+                Binding("ctrl+shift+v", "sys_paste", t("Paste"))]
 
     async def action_sys_paste(self) -> None:
         text, have_tool = await read_clipboard()
@@ -76,7 +82,7 @@ class PasteArea(TextArea):
 
 
 class Confirm(ModalScreen):
-    BINDINGS = [*kb("y", "yes", "Yes"), *kb("n", "no", "No"), Binding("escape", "no", "No")]
+    BINDINGS = [*kb("y", "yes", "Yes"), *kb("n", "no", "No"), Binding("escape", "no", t("No"))]
 
     def __init__(self, text: str):
         super().__init__()
@@ -97,7 +103,7 @@ class Confirm(ModalScreen):
 class TextPrompt(ModalScreen):
     """A single-line question (renaming a stream, for example)."""
 
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    BINDINGS = [Binding("escape", "cancel", t("Cancel"))]
 
     def __init__(self, title: str, value: str = "", placeholder: str = ""):
         super().__init__()
@@ -132,9 +138,9 @@ class UrlDialog(ModalScreen):
     """Create a stream or append links to an existing one."""
 
     BINDINGS = [
-        Binding("escape", "cancel", "Cancel"),
-        Binding("ctrl+s", "ok", "OK"),
-        Binding("ctrl+b", "save_to_fav", "To favourites"),
+        Binding("escape", "cancel", t("Cancel")),
+        Binding("ctrl+s", "ok", t("OK")),
+        Binding("ctrl+b", "save_to_fav", t("To favourites")),
     ]
 
     def __init__(self, cfg: dict, text: str = "", stream: Stream | None = None):
@@ -261,8 +267,8 @@ class FavouritesDialog(ModalScreen):
     """Saved links: quick start and list management."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("enter", "play_new", "New stream"),
+        Binding("escape", "close", t("Close")),
+        Binding("enter", "play_new", t("New stream")),
         *kb("a", "queue_cur", "+Queue"),
         *kb("d", "del_fav", "Delete"),
         *kb("p", "paste_url", "From clipboard"),
@@ -448,8 +454,8 @@ class QueueDialog(ModalScreen):
     """Reorder, remove and jump around the queue of one stream."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("enter", "jump", "Play this"),
+        Binding("escape", "close", t("Close")),
+        Binding("enter", "jump", t("Play this")),
         *kb("d", "remove", "Remove"),
         *kb("w", "up", "Up"),
         *kb("s", "down", "Down"),
@@ -562,7 +568,7 @@ class QueueDialog(ModalScreen):
 class SettingsDialog(ModalScreen):
     """Edit config.json without leaving the program."""
 
-    BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "save", "Save")]
+    BINDINGS = [Binding("escape", "cancel", t("Cancel")), Binding("ctrl+s", "save", t("Save"))]
 
     def __init__(self, cfg: dict):
         super().__init__()
@@ -607,11 +613,12 @@ class ComponentsDialog(ModalScreen):
     """Versions of everything StreamHub leans on, plus the buttons that refresh them."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close"),
+        Binding("escape", "close", t("Close")),
         *kb("u", "upd_ytdlp", "Update yt-dlp"),
         *kb("o", "own_ytdlp", "Own copy"),
         *kb("t", "upd_textual", "Update textual"),
         *kb("c", "check", "Test YouTube"),
+        *kb("y", "copy_log", "Copy journal"),
     ]
 
     def __init__(self, cfg: dict, test_url: str | None = None, on_config=None):
@@ -632,6 +639,7 @@ class ComponentsDialog(ModalScreen):
                 yield Button(t("Own copy of yt-dlp (o)"), variant="primary", id="own_ytdlp")
                 yield Button(t("Test YouTube (c)"), id="check")
                 yield Button(t("textual (t)"), id="upd_textual")
+                yield Button(t("Copy journal (y)"), id="copy_log")
                 yield Button(t("Close (Esc)"), id="close")
 
     def on_mount(self) -> None:
@@ -750,12 +758,16 @@ class ComponentsDialog(ModalScreen):
         if self._guard():
             self.run_worker(self._job(check_youtube(self.cfg, self.test_url, self.say)))
 
+    def action_copy_log(self) -> None:
+        self.app.action_copy_log()
+
     def action_close(self) -> None:
         self.dismiss(None)
 
     def on_button_pressed(self, event) -> None:
         {"upd_ytdlp": self.action_upd_ytdlp, "own_ytdlp": self.action_own_ytdlp,
          "upd_textual": self.action_upd_textual, "check": self.action_check,
+         "copy_log": self.action_copy_log,
          }.get(event.button.id, self.action_close)()
 
 
@@ -763,14 +775,14 @@ class CopyDialog(ModalScreen):
     """Right-click menu: everything worth putting on the clipboard."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("1", "copy_stream", "Stream address"),
-        Binding("enter", "copy_stream", "Stream address"),
-        Binding("2", "copy_source", "Source link"),
-        Binding("3", "copy_mpv", "mpv command"),
-        Binding("4", "copy_m3u", "Playlist"),
-        Binding("5", "copy_page", "Web page"),
-        Binding("6", "copy_log", "Journal"),
+        Binding("escape", "close", t("Close")),
+        Binding("1", "copy_stream", t("Stream address")),
+        Binding("enter", "copy_stream", t("Stream address")),
+        Binding("2", "copy_source", t("Source link")),
+        Binding("3", "copy_mpv", t("mpv command")),
+        Binding("4", "copy_m3u", t("Playlist")),
+        Binding("5", "copy_page", t("Web page")),
+        Binding("6", "copy_log", t("Journal")),
     ]
 
     def __init__(self, stream: Stream, ip: str, log_text: str = ""):
@@ -832,7 +844,7 @@ class CopyDialog(ModalScreen):
 
 
 class HelpScreen(ModalScreen):
-    BINDINGS = [Binding("escape", "close", "Close"), Binding("enter", "close", "Close"),
+    BINDINGS = [Binding("escape", "close", t("Close")), Binding("enter", "close", t("Close")),
                 Binding("question_mark", "close", "")]
 
     def compose(self) -> ComposeResult:

@@ -117,10 +117,10 @@ class StreamHubApp(App):
         *kb("s", "toggle", "Start/stop"),
         *kb("S", "toggle_all", "All on/off", show=False),
         *kb("r", "restart", "Restart"),
-        Binding("greater_than_sign", "skip", "Next"),
-        Binding("less_than_sign", "previous", "Prev", show=False),
-        Binding("left_square_bracket", "seek_back", "−60s", show=False),
-        Binding("right_square_bracket", "seek_forward", "+60s", show=False),
+        Binding("greater_than_sign", "skip", t("Next")),
+        Binding("less_than_sign", "previous", t("Prev"), show=False),
+        Binding("left_square_bracket", "seek_back", t("−60s"), show=False),
+        Binding("right_square_bracket", "seek_forward", t("+60s"), show=False),
         *kb("R", "record", "Record"),
         *kb("i", "queue", "Queue"),
         *kb("e", "rename", "Rename", show=False),
@@ -130,14 +130,14 @@ class StreamHubApp(App):
         *kb("k", "kick", "Kick", show=False),
         *kb("K", "kick_all", "Kick all", show=False),
         *kb("c", "copy_mpv", "Copy mpv", show=False),
-        *kb("y", "copy_log", "Copy log", show=False),
+        *kb("y", "copy_log", "Copy journal"),
         *kb("o", "options", "Settings"),
         *kb("u", "components", "Components"),
         *kb("x", "reset_config", "Reset cfg", show=False),
         *kb("l", "log_size", "Log", show=False),
         *kb("Q", "quit_app", "Quit"),
-        Binding("ctrl+q", "quit_app", "Quit", show=False),
-        Binding("question_mark", "help", "Help"),
+        Binding("ctrl+q", "quit_app", t("Quit"), show=False),
+        Binding("question_mark", "help", t("Help")),
     ]
 
     STREAM_COLUMNS = [("id", "#", 3), ("path", "Path", 6), ("state", "State", 24),
@@ -181,7 +181,7 @@ class StreamHubApp(App):
         streams.border_title = t("Streams")
         clients.border_title = t("Players on the selected stream")
         self.query_one("#detail_box").border_title = t("Selected stream")
-        self.query_one("#log").border_title = t("Journal (right-click or y to copy)")
+        self.query_one("#log").border_title = t("Journal — press y or right-click to copy")
         streams.focus()
         self._install_loop_handler()
 
@@ -701,7 +701,7 @@ class StreamHubApp(App):
                 else:
                     position = (f"{fmt_time(item.position)}/{fmt_time(item.duration)}"
                                 if item.duration else fmt_time(item.position))
-            speed = stream.progress.get("speed")
+            speed = stream.encode_speed()
             slow = stream.state == "streaming" and speed is not None and speed < 0.95
             rows[str(stream.id)] = [
                 Text(str(stream.id)), Text(stream.path),
@@ -772,8 +772,8 @@ class StreamHubApp(App):
                 lines.append(t("Output:  {info}", info=escape(stream.output_info)))
             progress = stream.progress
             if stream.state == "streaming":
-                speed = progress.get("speed")
-                speed_text = f"{speed:.2f}x" if speed else "—"
+                speed = stream.encode_speed()
+                speed_text = f"{speed:.2f}x" if speed is not None else t("measuring…")
                 if speed is not None and speed < 0.95:
                     speed_text = t("[red]{value} — the server cannot encode fast enough[/red]",
                                    value=speed_text)
