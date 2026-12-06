@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "streamhub-tv"
-version = "0.1.0"
+version = "0.1.1"
 description = "Re-stream YouTube (and anything yt-dlp handles) over your LAN as MPEG-TS, so ancient laptops can play it"
 readme = "README.md"
 license = { text = "MIT" }

@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.1.1] — 2026-12-06
+
+### Fixed
+
+- **Pausing a player flooded the journal.** The back-pressure hold used one threshold, so a
+  paused player — which still pops one chunk before blocking again — made the queue oscillate
+  around it: "player stopped reading" / "player is reading again" several times a second, and a
+  status that kept flicking back to *playing*. The hold now has hysteresis (start when every
+  queue is full, resume only once a player has drained to half) and a short hold is not written
+  to the journal at all.
+
 ## [0.1.0] — 2026-12-06
 
 First public release. StreamHub started as a single script that piped `yt-dlp` into `ffmpeg`
