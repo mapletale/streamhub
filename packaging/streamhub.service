@@ -12,7 +12,7 @@
 
 [Unit]
 Description=StreamHub — LAN re-streamer for YouTube and friends
-Documentation=https://github.com/YOUR-USER/streamhub
+Documentation=https://github.com/mapletale/streamhub
 After=network-online.target
 Wants=network-online.target
 

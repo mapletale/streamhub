@@ -3,7 +3,7 @@
 **Re-stream YouTube — and anything else yt-dlp can open — over your LAN as plain MPEG-TS, so a
 fifteen-year-old laptop can actually play it.**
 
-[![CI](https://github.com/YOUR-USER/streamhub/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR-USER/streamhub/actions/workflows/ci.yml)
+[![CI](https://github.com/mapletale/streamhub/actions/workflows/ci.yml/badge.svg)](https://github.com/mapletale/streamhub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 
@@ -55,7 +55,7 @@ system-wide, and `pipx uninstall streamhub-tv` removes it completely. Updating i
 From a clone, or without installing anything:
 
 ```bash
-git clone https://github.com/YOUR-USER/streamhub && cd streamhub
+git clone https://github.com/mapletale/streamhub && cd streamhub
 pipx install .          # or: pip install -e ".[dev]" inside a venv, to hack on it
 python3 -m streamhub    # or just run it from the folder
 ```

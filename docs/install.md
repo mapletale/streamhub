@@ -18,9 +18,9 @@ pipx ensurepath                  # puts ~/.local/bin on your PATH (log out and b
 
 pipx install streamhub-tv        # from PyPI
 # or straight from a clone:
-git clone https://github.com/YOUR-USER/streamhub && cd streamhub && pipx install .
+git clone https://github.com/mapletale/streamhub && cd streamhub && pipx install .
 # or straight from GitHub, without cloning:
-pipx install "git+https://github.com/YOUR-USER/streamhub"
+pipx install "git+https://github.com/mapletale/streamhub"
 ```
 
 What that actually did: created a virtualenv in `~/.local/share/pipx/venvs/streamhub-tv`,
