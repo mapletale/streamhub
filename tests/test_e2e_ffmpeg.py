@@ -105,20 +105,36 @@ async def test_local_file_streams_as_mpegts(hub, long_clip):
 
 
 async def test_pause_when_nobody_watches_keeps_the_position(hub, long_clip):
+    """With no players, ffmpeg must be held — not left running until idle_timeout.
+
+    The position is checked twice instead of comparing against a fixed number of seconds:
+    how far ffmpeg gets before the pipe and the reader buffers fill up depends on the bitrate
+    and the machine, but once it is held the position must stop moving altogether.
+    """
+    hub.cfg["idle_timeout"] = 30                    # long enough to watch the position settle
     stream = hub.new_stream([str(long_clip)], "480p", "auto", "e2e")
     await asyncio.sleep(0.4)
     await stream.start()
     await pull(hub.port, "/1", 2.0)
     await asyncio.sleep(0.5)
     assert not stream.clients
-    at_pause = stream.items[0].position
 
-    await asyncio.sleep(7)                          # idle_timeout is 5
+    await asyncio.sleep(4)                          # buffers fill, ffmpeg blocks on write
+    first = stream.items[0].position
+    await asyncio.sleep(4)
+    second = stream.items[0].position
+    assert second - first < 0.6, (
+        f"ffmpeg kept running with nobody watching: {first:.1f}s → {second:.1f}s")
+    assert stream.state == "streaming" and stream.proc is not None
+
+    hub.cfg["idle_timeout"] = 1                     # now let the watchdog stop it
+    for _ in range(20):
+        await asyncio.sleep(0.5)
+        if stream.state in ("idle", "waiting"):
+            break
     assert stream.state in ("idle", "waiting")
     assert stream.proc is None
-    assert 0 <= stream.items[0].position <= at_pause
-    drift = stream.items[0].position + hub.cfg["resume_rewind"] - at_pause
-    assert drift < 4, f"ffmpeg ran {drift:.1f}s ahead of the player"
+    assert 0 <= stream.items[0].position <= second  # resume_rewind moved it back, not forward
 
     _, received, _ = await pull(hub.port, "/1", 1.5)
     assert received > 10000                         # and it resumes
@@ -236,10 +252,14 @@ async def test_queue_reaches_the_end_and_then_refuses(hub, short_clip):
     await stream.start()
     loop = asyncio.get_event_loop()
     deadline = loop.time() + 40
+    watchers = []
     while stream.state != "finished" and loop.time() < deadline:
         if not stream.clients:
-            asyncio.ensure_future(pull(hub.port, stream.path, 2.0))
+            watchers.append(asyncio.ensure_future(pull(hub.port, stream.path, 2.0)))
         await asyncio.sleep(1)
+    for watcher in watchers:
+        watcher.cancel()
+    await asyncio.gather(*watchers, return_exceptions=True)
     assert stream.state == "finished"
 
     reader, writer = await asyncio.open_connection("127.0.0.1", hub.port)
