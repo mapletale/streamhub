@@ -5,7 +5,7 @@ Bug reports with a journal excerpt are welcome, and so are small, focused pull r
 ## Getting set up
 
 ```bash
-git clone https://github.com/YOUR-USER/streamhub && cd streamhub
+git clone https://github.com/mapletale/streamhub && cd streamhub
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 python3 -m streamhub
