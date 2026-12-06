@@ -23,11 +23,17 @@ def translatable_strings() -> set[str]:
     for path in PACKAGE.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "t" and node.args
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if (node.func.id == "t" and node.args
                     and isinstance(node.args[0], ast.Constant)
                     and isinstance(node.args[0].value, str)):
                 found.add(node.args[0].value)
+            # kb() passes its description through t() at import time (footer labels)
+            if (node.func.id == "kb" and len(node.args) >= 3
+                    and isinstance(node.args[2], ast.Constant)
+                    and isinstance(node.args[2].value, str) and node.args[2].value):
+                found.add(node.args[2].value)
     found |= {label for label, _style in STATE_LABELS.values()}
     found |= set(MODE_HINT.values())
     found |= set(KIND_LABEL.values())

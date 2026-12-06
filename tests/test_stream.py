@@ -1,4 +1,5 @@
 import asyncio
+import time
 from pathlib import Path
 
 from streamhub.hub import Hub
@@ -250,3 +251,45 @@ async def test_long_hold_is_logged_once(cfg, writer, monkeypatch):
     await asyncio.wait_for(task, 2)
     assert len(messages) == 2, messages
     assert "stopped reading" in messages[0] and "reading again" in messages[1]
+
+
+async def test_paused_means_the_player_stopped_taking_data(cfg, writer):
+    """A full queue is not a paused player.
+
+    After a pause ffmpeg catches up in a burst, the queue fills, the hold kicks in, the player
+    drains it, and so on. The status must not flicker to "paused" during that, and the journal
+    must stay quiet: what matters is whether the player is still accepting bytes.
+    """
+    hub = Hub(cfg, silent)
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("u")]
+    stream.state = "streaming"
+    client = Client("1.1.1.1", 1, writer)
+    client.queued_bytes = 10_000_000          # queue full to the brim
+    stream.clients[client.id] = client
+
+    client.last_progress = time.monotonic()   # …but data keeps flowing
+    assert stream.players_idle() is False
+    assert stream.view_state == "streaming"
+
+    client.last_progress = time.monotonic() - 30   # really stopped
+    assert stream.players_idle() is True
+    assert stream.view_state == "paused"
+
+
+async def test_measured_speed_ignores_the_pause(cfg):
+    """ffmpeg's own speed is an average since start, so a long hold drags it to 0.1x."""
+    hub = Hub(cfg, silent)
+    stream = Stream(hub, 1, "480p", "auto")
+    assert stream.encode_speed() is None               # nothing measured yet
+
+    now = time.monotonic()
+    for offset in range(0, 11):                        # ten seconds of real-time encoding
+        stream._speed_samples.append((now - 10 + offset, 100.0 + offset))
+    assert abs(stream.encode_speed() - 1.0) < 0.05
+
+    stream._speed_samples.clear()                      # a hold wipes the window
+    assert stream.encode_speed() is None
+    for offset in range(0, 11):                        # catching up after the pause
+        stream._speed_samples.append((now - 10 + offset, 100.0 + offset * 4))
+    assert stream.encode_speed() > 3

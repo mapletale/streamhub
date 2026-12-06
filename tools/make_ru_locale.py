@@ -99,7 +99,10 @@ STRINGS = {
     "Streams": "Потоки",
     "Players on the selected stream": "Хосты выбранного потока",
     "Selected stream": "Выбранный поток",
-    "Journal (right-click or y to copy)": "Журнал (ПКМ или y — скопировать)",
+    "Journal — press y or right-click to copy": "Журнал — y или ПКМ, чтобы скопировать",
+    "Copy journal": "Копировать журнал",
+    "Copy journal (y)": "Скопировать журнал (y)",
+    "measuring…": "измеряю…",
     "#": "№", "Path": "Путь", "State": "Статус", "Now playing": "Сейчас",
     "Position": "Позиция", "Qual.": "Кач.", "Mode": "Режим", "Hosts": "Хостов",
     "Out": "Исх.", "Sent": "Отдано", "Host": "Хост", "Conn": "Соед", "Uptime": "Время",
@@ -364,9 +367,30 @@ RU_SETTINGS = {
 }
 
 
+# Short labels for the footer (they come from kb() / Binding descriptions).
+RU_KEYS = {
+    "New": "Новый", "Clipboard": "Из буфера", "★Saved": "★Избранное", "+Save": "+В избр.",
+    "+Links": "+Ссылки", "Start/stop": "Старт/стоп", "All on/off": "Все вкл/выкл",
+    "Restart": "Рестарт", "Next": "След.", "Prev": "Пред.", "−60s": "−60с", "+60s": "+60с",
+    "Record": "Запись", "Queue": "Очередь", "Rename": "Имя", "Delete": "Удалить",
+    "Quality": "Качество", "Mode": "Режим", "Kick": "Кик", "Kick all": "Кик всех",
+    "Copy mpv": "Копир. mpv", "Copy journal": "Копир. журнал", "Settings": "Настройки",
+    "Components": "Компоненты", "Reset cfg": "Сброс кфг", "Log": "Журнал", "Quit": "Выход",
+    "Help": "Помощь", "Cancel": "Отмена", "Close": "Закрыть", "OK": "OK", "Save": "Сохранить",
+    "Yes": "Да", "No": "Нет", "Paste": "Вставить", "To favourites": "В избранное",
+    "From clipboard": "Из буфера", "Play this": "Играть", "Remove": "Удалить",
+    "Up": "Выше", "Down": "Ниже", "Own copy": "Своя копия", "Test YouTube": "Проверить YouTube",
+    "Update yt-dlp": "Обновить yt-dlp", "Update textual": "Обновить textual",
+    "New stream": "Новый поток", "Stream address": "Адрес потока",
+    "Source link": "Ссылка источника", "mpv command": "Команда mpv",
+    "Playlist": "Плейлист", "Web page": "Страница", "Journal": "Журнал",
+}
+
+
 def main() -> None:
     catalogue = dict(STRINGS)
     catalogue.update(RU_SETTINGS)
+    catalogue.update(RU_KEYS)
     for english, russian in RU_STATES.items():
         catalogue[english] = russian
     for key, english in MODE_HINT.items():

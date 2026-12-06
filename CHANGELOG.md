@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.1.2] — 2026-12-06
+
+### Fixed
+
+- **"Paused" now means the player stopped taking data**, not "its queue is full". After a pause
+  ffmpeg catches up in a burst, fills the queue, gets held, the player drains it and so on —
+  normal flow control that used to show up as a stuck *paused* status and an endless
+  stopped-reading/reading-again loop in the journal while playback was perfectly fine.
+- **The encoding speed is measured over the last twelve seconds** instead of being taken from
+  ffmpeg, whose `speed` is an average since it started: a two-minute pause dragged it down to
+  0.09x and produced a false "the server cannot encode fast enough" long after the stream had
+  recovered. Samples taken while the pipeline is held are discarded.
+
+### Changed
+
+- The journal copy key (**y**) is visible in the footer again, the components window can copy
+  its own log, and the footer labels are translated like the rest of the interface.
+
 ## [0.1.1] — 2026-12-06
 
 ### Fixed
