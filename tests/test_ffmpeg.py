@@ -78,3 +78,18 @@ def test_recording_to_mkv_switches_container(cfg):
     command = build_command(cfg, ["-re"], make(vcodec="avc1", height=720, fps=30),
                             "720p30", True, 0, 0, record_path="/tmp/out.mkv")
     assert "[f=matroska:onfail=ignore]/tmp/out.mkv" in command[-1]
+
+
+def test_media_server_headers_are_forwarded_without_injection(cfg):
+    resolved = make(vcodec="avc1", height=480, fps=30, video_url="https://cdn/v.mp4",
+                    headers={"Referer": "https://site/\r\nX-Evil: 1"})
+    command = build_command(cfg, [], resolved, "480p", True, 0, 0)
+    assert command[command.index("-headers") + 1] == "Referer: https://site/X-Evil: 1\r\n"
+    rtmp = build_command(cfg, [], make(vcodec="avc1", height=480, fps=30, video_url="rtmp://h/live"),
+                         "480p", True, 0, 0)
+    assert "-reconnect" not in rtmp
+
+
+def test_subtitles_forbid_copying():
+    resolved = make(vcodec="avc1", height=360, fps=30)
+    assert can_copy(resolved, "480p", "auto") and not can_copy(resolved, "480p", "auto", "/tmp/a.srt")

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import subprocess
 
 from .config import CANVAS, parse_quality
-from .resolve import Resolved
+from .resolve import Resolved, header_lines
 
 _pace_cache: dict[str, list[str]] = {}
 
@@ -35,8 +36,10 @@ async def detect_pace(ffmpeg: str) -> list[str]:
     return _pace_cache[ffmpeg]
 
 
-def can_copy(res: Resolved, quality, mode: str) -> bool:
+def can_copy(res: Resolved, quality, mode: str, subtitles: str | None = None) -> bool:
     """Can the video be passed through untouched?"""
+    if subtitles:  # text is drawn into the picture
+        return False
     if mode in ("transcode", "fixed", "audio") or res.audio_only:
         return False
     height, fps = parse_quality(quality)
@@ -54,11 +57,18 @@ def can_copy(res: Resolved, quality, mode: str) -> bool:
 
 
 def _tee_escape(path: str) -> str:
-    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("|", "\\|")
+    return re.sub(r"([\\':|])", r"\\\1", str(path))
+
+
+def _filter_escape(path: str) -> str:
+    """Quote a path for use inside a filter graph: once for the option, once for the graph."""
+    option = re.sub(r"([\\':])", r"\\\1", str(path))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", option)
 
 
 def build_command(cfg, pace: list[str], res: Resolved, quality, copy: bool, position: float,
-                  ts_offset: float, mode: str = "auto", record_path: str | None = None) -> list[str]:
+                  ts_offset: float, mode: str = "auto", record_path: str | None = None,
+                  subtitles: str | None = None) -> list[str]:
     """Assemble the full ffmpeg command line for one queue item."""
     cmd = [cfg["ffmpeg"], "-hide_banner", "-nostdin", "-nostats", "-loglevel", "warning",
            "-progress", "pipe:2"]
@@ -67,9 +77,11 @@ def build_command(cfg, pace: list[str], res: Resolved, quality, copy: bool, posi
 
     def source(url: str) -> list[str]:
         opts = ["-thread_queue_size", "1024"]
-        if not res.local:
+        if not res.local and url.lower().startswith("http"):  # rtmp and friends reject these
             if res.user_agent:
                 opts += ["-user_agent", res.user_agent]
+            if res.headers:
+                opts += ["-headers", header_lines(res.headers)]
             if ".m3u8" in url or ".mpd" in url or "manifest.googlevideo.com" in url:
                 # Disable socket reuse across CDN hosts in HLS/DASH, otherwise the log fills
                 # with "keepalive request failed".
@@ -110,6 +122,13 @@ def build_command(cfg, pace: list[str], res: Resolved, quality, copy: bool, posi
                 video_filter = f"scale=-2:'min({height},ih)':flags=bilinear"
             if res.fps and res.fps > max_fps + 0.5:
                 video_filter += f",fps={max_fps}"
+            if subtitles:
+                # -ss restarts the timestamps at zero, so shift them back while drawing the text.
+                video_filter += (f",setpts=PTS+{max(0.0, position):.3f}/TB"
+                                 f",subtitles=filename={_filter_escape(subtitles)}"
+                                 f":force_style='Fontsize={int(cfg.get('subtitle_size') or 22)},"
+                                 f"Outline=2,Shadow=0'"
+                                 f",setpts=PTS-{max(0.0, position):.3f}/TB")
             level = "4.0" if height > 720 else ("3.2" if max_fps > 30 else "3.1")
             cmd += ["-vf", video_filter, "-c:v", "libx264", "-preset", str(cfg["x264_preset"]),
                     "-tune", "fastdecode", "-profile:v", "main", "-level", level,
@@ -125,9 +144,15 @@ def build_command(cfg, pace: list[str], res: Resolved, quality, copy: bool, posi
     if record_path:
         # One encode, two destinations. onfail=ignore means a full disk kills the recording,
         # not the stream people are watching.
-        container = "matroska" if str(record_path).endswith(".mkv") else "mpegts"
+        container, live_options = "mpegts", ""
+        if str(record_path).endswith(".mkv"):
+            container = "matroska"
+            if not audio_only and not copy:
+                # Matroska wants the H.264 headers up front, MPEG-TS wants them in the stream.
+                cmd += ["-flags:v", "+global_header"]
+                live_options = ":bsfs/v=dump_extra=freq=keyframe"
         cmd += ["-f", "tee",
-                f"[f=mpegts:mpegts_flags=+resend_headers]pipe\\:1|"
+                f"[f=mpegts:mpegts_flags=+resend_headers{live_options}]pipe\\:1|"
                 f"[f={container}:onfail=ignore]{_tee_escape(record_path)}"]
     else:
         cmd += ["-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1"]

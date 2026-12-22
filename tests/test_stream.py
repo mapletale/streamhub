@@ -293,3 +293,241 @@ async def test_measured_speed_ignores_the_pause(cfg):
     for offset in range(0, 11):                        # catching up after the pause
         stream._speed_samples.append((now - 10 + offset, 100.0 + offset * 4))
     assert stream.encode_speed() > 3
+
+
+async def playing_stream(cfg, urls, run_ffmpeg):
+    """A stream whose ffmpeg is replaced with a coroutine and that needs neither player nor yt-dlp."""
+    hub = Hub(cfg, silent)
+    await hub.ensure_server()
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item(url) for url in urls]
+    stream.recording = True
+    stream._run_ffmpeg = run_ffmpeg
+
+    async def resolved(item):
+        pass
+
+    stream._ensure_resolved = resolved
+    hub.streams[1] = stream
+    return hub, stream
+
+
+async def test_two_quick_skips_never_run_two_ffmpegs(cfg):
+    running, most = 0, 0
+
+    async def ffmpeg(item):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.05)
+            running -= 1
+
+    hub, stream = await playing_stream(cfg, ["1", "2", "3", "4"], ffmpeg)
+    try:
+        await stream.start()
+        await asyncio.sleep(0.05)
+        await asyncio.gather(stream.skip(), stream.skip())
+        await asyncio.sleep(0.2)
+        assert stream.current == 2
+        assert most == 1 and running == 1
+    finally:
+        await hub.shutdown()
+
+
+async def test_late_progress_does_not_undo_a_seek(cfg):
+    async def ffmpeg(item):
+        try:
+            await asyncio.sleep(30)
+        finally:
+            item.position = 100.0          # the last report of a dying ffmpeg
+
+    hub, stream = await playing_stream(cfg, ["1"], ffmpeg)
+    try:
+        stream.items[0].duration = 1000
+        stream.items[0].position = 100.0
+        await stream.start()
+        await asyncio.sleep(0.05)
+        await stream.seek(60)
+        assert stream.items[0].position == 160.0
+    finally:
+        await hub.shutdown()
+
+
+async def test_repeat_starts_the_queue_over(cfg):
+    played = []
+
+    async def ffmpeg(item):
+        played.append(item.url)
+        stream._round_played = True
+        await asyncio.sleep(0.01)
+        return "eof"
+
+    hub, stream = await playing_stream(cfg, ["1", "2"], ffmpeg)
+    try:
+        stream.repeat = True
+        await stream.start()
+        await asyncio.sleep(0.3)
+        assert played[:5] == ["1", "2", "1", "2", "1"]
+        stream.repeat = False
+        await asyncio.sleep(0.2)
+        assert stream.state == "finished"
+    finally:
+        await hub.shutdown()
+
+
+async def test_repeat_gives_up_when_nothing_plays(cfg):
+    from streamhub.resolve import PermanentError
+    attempts = []
+
+    async def ffmpeg(item):
+        attempts.append(item.url)
+        raise PermanentError("private video")
+
+    hub, stream = await playing_stream(cfg, ["1", "2"], ffmpeg)
+    try:
+        stream.repeat = True
+        await stream.start()
+        await asyncio.sleep(0.3)
+        assert attempts == ["1", "2"]              # one attempt each, no retries, no endless loop
+        assert stream.state == "finished" and stream.message == "private video"
+    finally:
+        await hub.shutdown()
+
+
+async def test_removing_the_playing_item_does_not_skip_the_next(cfg):
+    played, go = [], asyncio.Event()
+
+    async def ffmpeg(item):
+        played.append(item.url)
+        if item.url == "1":
+            await go.wait()
+        return "eof"
+
+    hub, stream = await playing_stream(cfg, ["1", "2", "3"], ffmpeg)
+    try:
+        await stream.start()
+        await asyncio.sleep(0.05)
+        stream.queue_remove(0)
+        go.set()
+        await asyncio.sleep(0.2)
+        assert played == ["1", "2", "3"]
+    finally:
+        await hub.shutdown()
+
+
+async def test_a_paused_viewer_does_not_stop_a_recording(cfg, writer):
+    stream = Stream(Hub(cfg, silent), 1, "480p", "auto")
+    stream.items = [Item("u")]
+    stream.recording = True
+    client = Client("1.1.1.1", 1, writer)
+    client.queued_bytes = 50_000_000
+    stream.clients[client.id] = client
+    await asyncio.wait_for(stream._wait_room(), 1)
+    assert not stream.stalled
+
+
+async def test_shuffle_leaves_the_current_item_alone(cfg):
+    stream = Stream(Hub(cfg, silent), 1, "480p", "auto")
+    stream.items = [Item(str(n)) for n in range(30)]
+    stream.current = 3
+    assert stream.queue_shuffle() == 26
+    assert [i.url for i in stream.items[:4]] == ["0", "1", "2", "3"]
+    assert sorted(int(i.url) for i in stream.items) == list(range(30))
+
+
+async def test_playlist_link_starts_from_the_linked_video(cfg, monkeypatch):
+    """watch?v=X&list=Y means "from X on", and the player must wait for the expansion."""
+    from streamhub import hub as hub_module
+    entries = [(f"https://www.youtube.com/watch?v={c * 11}", c) for c in "abc"]
+    release = asyncio.Event()
+
+    async def probe(url, cfg, limit):
+        await release.wait()
+        return list(entries)
+
+    async def resolve(url, quality, audio_only=False, log=None):
+        return RESOLVED
+
+    monkeypatch.setattr(hub_module, "probe_playlist", probe)
+    hub = Hub(cfg, silent)
+    hub.resolve = resolve
+    await hub.ensure_server()
+    played = []
+
+    async def ffmpeg(item):
+        played.append(item.url)
+        await asyncio.sleep(30)
+
+    try:
+        stream = hub.new_stream([f"https://www.youtube.com/watch?v={'b' * 11}&list=PL1"], "480p", "auto")
+        stream._run_ffmpeg = ffmpeg
+        stream.recording = True
+        await stream.start()
+        await asyncio.sleep(0.1)
+        assert played == []
+        release.set()
+        await asyncio.sleep(0.2)
+        assert played == [entries[1][0]]
+        assert len(stream.items) == 3 and stream.current == 1
+    finally:
+        await hub.shutdown()
+
+
+async def test_next_item_is_prepared_only_near_the_end(cfg):
+    """Direct links expire in minutes: fetching them all through a film was a request every 150 s."""
+    hub = Hub(cfg, silent)
+    calls = []
+
+    async def resolve(url, quality, audio_only=False, log=None):
+        calls.append(url)
+        raise RuntimeError("no luck")
+
+    hub.resolve = resolve
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items = [Item("https://y/1"), Item("https://y/2")]
+    stream.items[0].duration, stream.items[0].position = 3600, 10
+    stream.runner = asyncio.create_task(asyncio.sleep(30))
+    hub.streams[1] = stream
+    await hub.maintain()
+    assert calls == []
+    stream.items[0].position = 3560
+    await hub.maintain()
+    await hub.maintain()                           # failed once: not again five seconds later
+    assert calls == ["https://y/2"]
+    stream.runner.cancel()
+
+
+async def test_broken_state_file_is_kept(cfg):
+    from streamhub.util import STATE_FILE
+    STATE_FILE.write_text('{"streams": [oops')
+    messages = []
+    Hub(cfg, lambda text, level="info": messages.append(text)).load()
+    backup = STATE_FILE.with_name("streams.json.broken")
+    assert "oops" in backup.read_text() and "streams.json.broken" in messages[0]
+    backup.unlink()
+
+
+async def test_new_options_survive_a_restart(cfg):
+    hub = Hub(cfg, silent)
+    stream = Stream(hub, 1, "480p", "auto")
+    stream.items, stream.repeat, stream.subtitles = [Item("u")], True, "ru"
+    hub.streams[1] = stream
+    hub.save(force=True)
+    other = Hub(cfg, silent)
+    other.load()
+    assert other.streams[1].repeat is True and other.streams[1].subtitles == "ru"
+
+
+async def test_alternating_ffmpeg_warnings_do_not_flood_the_journal(cfg):
+    messages = []
+    stream = Stream(Hub(cfg, lambda text, level="info": messages.append(text)), 1, "480p", "auto")
+    reader = asyncio.StreamReader()
+    for n in range(50):
+        reader.feed_data(f"[NULL @ 0x55{n}ab] Invalid NAL unit size (-{n} > {n})\n"
+                         f"[NULL @ 0x55{n}ab] missing picture of size {n}\n".encode())
+    reader.feed_eof()
+    await stream._stderr_loop(type("Proc", (), {"stderr": reader}), Item("u"))
+    assert len(messages) == 2

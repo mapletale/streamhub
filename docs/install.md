@@ -16,11 +16,9 @@ without you having to think about it.
 sudo apt install pipx            # Debian/Ubuntu; Fedora: sudo dnf install pipx
 pipx ensurepath                  # puts ~/.local/bin on your PATH (log out and back in once)
 
-pipx install streamhub-tv        # from PyPI
-# or straight from a clone:
-git clone https://github.com/mapletale/streamhub && cd streamhub && pipx install .
-# or straight from GitHub, without cloning:
 pipx install "git+https://github.com/mapletale/streamhub"
+# or from a clone:
+git clone https://github.com/mapletale/streamhub && cd streamhub && pipx install .
 ```
 
 What that actually did: created a virtualenv in `~/.local/share/pipx/venvs/streamhub-tv`,
@@ -31,14 +29,14 @@ installing pipx itself, and no other program can be affected by it.
 The two external tools stay separate, because they are not Python libraries of this project:
 
 ```bash
-sudo apt install ffmpeg nodejs   # required / strongly recommended
-pipx install yt-dlp              # distribution packages of yt-dlp are usually too old
+sudo apt install ffmpeg                # required
+pipx install "yt-dlp[default,deno]"    # with the JavaScript runtime YouTube needs
 ```
 
 ## Updating
 
 ```bash
-pipx upgrade streamhub-tv                  # installed from PyPI
+pipx upgrade streamhub-tv                  # installed from GitHub
 cd streamhub && git pull && pipx install --force .   # installed from a clone
 pipx upgrade-all                           # everything pipx manages, including yt-dlp
 ```
@@ -58,6 +56,7 @@ touched — remove them yourself if you want a clean slate:
 ```bash
 rm -rf ~/.config/streamhub          # settings, favourites, saved streams
 rm -rf ~/.local/state/streamhub     # log file
+rm -rf ~/.cache/streamhub           # downloaded subtitles
 rm -rf ~/.local/share/streamhub     # the virtualenv StreamHub may have made for itself
 rm -rf ~/Videos/streamhub           # recordings, if you made any
 ```
@@ -68,7 +67,7 @@ rm -rf ~/Videos/streamhub           # recordings, if you made any
 
 | Method | Command | Use it when |
 |--------|---------|-------------|
-| **pipx** | `pipx install streamhub-tv` | You just want to run the program. |
+| **pipx** | `pipx install "git+https://github.com/mapletale/streamhub"` | You just want to run the program. |
 | **venv + pip** | `python3 -m venv .venv && . .venv/bin/activate && pip install -e ".[dev]"` | You are changing the code: `-e` means edits take effect immediately. |
 | **no install** | `python3 -m streamhub` inside the clone | Trying it out. If Textual is missing, StreamHub offers to put it in its own virtualenv and restarts itself. |
 

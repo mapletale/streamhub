@@ -171,3 +171,97 @@ def test_page_template_is_valid(cfg):
     page = server.index_html("10.0.0.1").decode()
     assert "{{" not in page and "StreamHub" in page
     assert "const TOKEN = \"\";" in page
+
+
+async def api(hub, path, body=None, method="POST"):
+    hub.cfg["api_token"] = "secret"
+    answer = await request(hub.port, f"/api/streams{path}", method=method, token="secret",
+                           body=None if body is None else json.dumps(body))
+    return answer.split()[1], json.loads(body_of(answer))
+
+
+@pytest.mark.parametrize(("path", "body"), [
+    ("", [1, 2]), ("", {"urls": 5}), ("", {"urls": ["/tmp/x.mp4"], "mode": "bogus"}),
+    ("/1/frobnicate", None), ("/1/seek", {"delta": "abc"}), ("/1/jump", {"index": 99}),
+    ("/1/jump", {}), ("/1/set", {"mode": "bogus"}), ("/1/set", {"subtitles": "?!"}),
+])
+async def test_api_answers_400_to_nonsense(hub, path, body):
+    """These used to drop the connection, or to say "ok" and do nothing."""
+    status, data = await api(hub, path, body)
+    assert status == "400" and data["error"]
+
+
+async def test_api_accepts_a_single_link_as_a_string(hub):
+    status, data = await api(hub, "", {"urls": "https://example.com/v.mp4"})
+    assert status == "200"
+    assert [item["url"] for item in data["stream"]["queue"]] == ["https://example.com/v.mp4"]
+
+
+async def test_api_edits_the_queue_and_the_settings(hub):
+    stream = hub.streams[1]
+    stream.manual_stop = True
+    status, data = await api(hub, "/1/add", {"urls": ["/tmp/b.mp4", "/tmp/c.mp4"]})
+    assert status == "200" and len(data["stream"]["queue"]) == 3
+    _, data = await api(hub, "/1/remove", {"index": 1})
+    assert [i["url"] for i in data["stream"]["queue"]][1:] == ["/tmp/c.mp4"]
+    _, data = await api(hub, "/1/set", {"quality": "360p", "mode": "fixed", "subtitles": "ru",
+                                        "repeat": True, "name": 42})
+    got = data["stream"]
+    assert (got["quality"], got["mode"], got["subtitles"], got["repeat"], got["name"]) == (
+        "360p", "fixed", "ru", True, "42")
+    _, data = await api(hub, "/1/jump", {"index": 1})
+    assert data["stream"]["current"] == 1
+
+
+async def test_token_in_the_query_is_decoded(hub):
+    hub.cfg["api_token"] = "a b+ж"
+    answer = await request(hub.port, "/api/streams/1/stop?token=a%20b%2B%D0%B6", method="POST")
+    assert "200 OK" in answer
+
+
+async def test_links_use_the_address_the_client_came_to(hub):
+    reader, writer = await asyncio.open_connection("127.0.0.1", hub.port)
+    writer.write(b"GET /playlist.m3u HTTP/1.1\r\nHost: 10.8.0.1:8888\r\n\r\n")
+    text = (await asyncio.wait_for(reader.read(10000), 5)).decode()
+    writer.close()
+    assert f"http://10.8.0.1:{hub.port}/1" in text
+    assert "evil" not in HttpServer.public_host({"host": 'evil"><script>'})
+
+
+async def test_browser_player_is_served(hub):
+    page = await request(hub.port, "/", accept="text/html")
+    assert '<script src="/player.js"' in page and "__" not in page.split("<script>")[0]
+    assert "mpegts" in await request(hub.port, "/player.js")
+
+
+async def test_highest_port_does_not_crash(cfg):
+    messages = []
+    cfg.update(base_port=65535, bind="127.0.0.1")
+    blocker = socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", 65535))
+    blocker.listen(1)
+    try:
+        hub = Hub(cfg, lambda m, level="info": messages.append(level))
+        await hub.ensure_server()
+        assert not hub.listening and "error" in messages
+    finally:
+        blocker.close()
+
+
+async def test_saving_settings_keeps_a_fallback_port(cfg):
+    """8888 was taken, 8889 is in use: changing an unrelated setting must not restart the server."""
+    blocker = socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("0.0.0.0", cfg["base_port"]))
+    blocker.listen(1)
+    hub = Hub(cfg, silent)
+    try:
+        await hub.ensure_server()
+        server = hub.http.server
+        hub.cfg = dict(cfg, idle_timeout=77)
+        await hub._apply_async()
+        assert hub.http.server is server
+    finally:
+        await hub.shutdown()
+        blocker.close()

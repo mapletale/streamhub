@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from pathlib import Path
 
-from .util import CONFIG_DIR, CONFIG_FILE, FAVOURITES_FILE, set_log_size
+from .util import CONFIG_DIR, CONFIG_FILE, FAVOURITES_FILE, keep_broken_copy, set_log_size
 
 QUALITIES = ["240p", "360p", "480p", "720p30", "720p60", "1080p30"]
 MODES = ["auto", "transcode", "fixed", "audio"]
@@ -23,6 +24,8 @@ MODE_HINT = {
 }
 # Frame size for "fixed" mode: identical for every item so the player never re-creates its window.
 CANVAS = {240: (426, 240), 360: (640, 360), 480: (854, 480), 720: (1280, 720), 1080: (1920, 1080)}
+X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
+                "slower", "veryslow")
 # How long a resolved direct URL is considered fresh.
 RESOLVE_TTL = 150
 
@@ -30,7 +33,10 @@ RESOLVE_TTL = 150
 def normalise_quality(value) -> str:
     """Accept old integers, sloppy strings and unknown values; always return a valid quality."""
     if isinstance(value, (int, float)):
-        number = int(value)
+        try:
+            number = int(value)
+        except (ValueError, OverflowError):  # NaN and Infinity are legal in Python's JSON
+            return "720p60"
         return "720p60" if number == 720 else (f"{number}p" if f"{number}p" in QUALITIES else "720p60")
     text = str(value).strip().lower().replace(" ", "")
     if text in ("720", "720p", "720p60"):
@@ -114,6 +120,9 @@ DEFAULTS: dict = {
     "x264_crf": 26,
     "x264_maxrate_k": 1400,
     "audio_bitrate_k": 128,
+    # ── subtitles ─────────────────────────────────────────────────────────────
+    "subtitle_languages": "",      # what the subtitle key cycles through, e.g. "ru,en"; empty = automatic
+    "subtitle_size": 22,           # height of burned-in text, in libass units
     # ── recording ─────────────────────────────────────────────────────────────
     "record_dir": str(Path.home() / "Videos/streamhub"),
     "record_container": "ts",      # ts (safest, resumable) or mkv
@@ -131,12 +140,14 @@ NUMERIC = {
     "data_timeout": (10, 3600), "max_retries": (0, 100), "retry_backoff_max": (1, 600),
     "prefetch_ahead": (0, 20), "x264_crf": (10, 45), "x264_maxrate_k": (200, 20000),
     "audio_bitrate_k": (32, 320), "log_keep_mb": (1, 100), "socket_sndbuf_kb": (0, 8192),
+    "subtitle_size": (10, 60),
     "ytdlp_min_interval": (0, 60), "botcheck_cooldown": (0, 3600), "ytdlp_stale_days": (0, 365),
 }
 BOOLEAN = ("lan_only", "expand_playlists", "autostart_restored", "force_ipv4",
            "ytdlp_auto_update", "metrics")
 TEXT = ("bind", "ytdlp", "ffmpeg", "ffprobe", "cookies_from_browser", "cookies_file",
-        "x264_preset", "record_dir", "record_container", "language", "api_token")
+        "x264_preset", "record_dir", "record_container", "language", "api_token",
+        "subtitle_languages")
 
 # What the in-app settings screen shows, in this order.
 EDITABLE: list[tuple[str, str]] = [
@@ -173,6 +184,8 @@ EDITABLE: list[tuple[str, str]] = [
     ("x264_crf", "x264 quality (CRF, lower is better)"),
     ("x264_maxrate_k", "Video bitrate ceiling, kbit/s"),
     ("audio_bitrate_k", "Audio bitrate, kbit/s"),
+    ("subtitle_languages", "Subtitle languages (ru,en; empty = automatic)"),
+    ("subtitle_size", "Subtitle size"),
     ("language", "Interface language (auto/en/ru…)"),
     ("ytdlp", "yt-dlp command"),
     ("ffmpeg", "ffmpeg command"),
@@ -198,6 +211,12 @@ def as_bool(value, default: bool = False) -> bool:
     return default
 
 
+def subtitle_codes(value) -> list[str]:
+    """``"ru, en"`` → ``["ru", "en"]``; anything that is not a language code is dropped."""
+    codes = re.split(r"[\s,;]+", str(value or "").strip())
+    return list(dict.fromkeys(c for c in codes if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", c)))
+
+
 def validate(raw: dict) -> tuple[dict, list[str]]:
     """Coerce a config dictionary into something usable. Returns ``(config, notes)``."""
     cfg = dict(DEFAULTS)
@@ -207,13 +226,20 @@ def validate(raw: dict) -> tuple[dict, list[str]]:
     for key, (low, high) in NUMERIC.items():
         try:
             number = int(float(cfg.get(key, DEFAULTS[key])))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             notes.append(f"{key}: {cfg.get(key)!r} is not a number, using {DEFAULTS[key]}")
             number = DEFAULTS[key]
         if not low <= number <= high:
             notes.append(f"{key}: {number} is outside {low}..{high}, clamping")
             number = max(low, min(high, number))
         cfg[key] = number
+
+    # The hold must start before the per-player queue overflows, or a paused player loses data.
+    ceiling = cfg["client_queue_mb"] * 1024 * 3 // 4
+    if cfg["pause_queue_kb"] > ceiling:
+        notes.append(f"pause_queue_kb: {cfg['pause_queue_kb']} does not fit into client_queue_mb, "
+                     f"using {ceiling}")
+        cfg["pause_queue_kb"] = ceiling
 
     for key in BOOLEAN:
         cfg[key] = as_bool(cfg.get(key), DEFAULTS[key])
@@ -228,6 +254,11 @@ def validate(raw: dict) -> tuple[dict, list[str]]:
     if cfg["record_container"] not in ("ts", "mkv"):
         notes.append(f"record_container: {cfg['record_container']!r} unknown, using ts")
         cfg["record_container"] = "ts"
+
+    if cfg["x264_preset"] not in X264_PRESETS:
+        notes.append(f"x264_preset: {cfg['x264_preset']!r} unknown, using {DEFAULTS['x264_preset']}")
+        cfg["x264_preset"] = DEFAULTS["x264_preset"]
+    cfg["subtitle_languages"] = ",".join(subtitle_codes(cfg["subtitle_languages"]))
 
     cfg["default_quality"] = normalise_quality(cfg.get("default_quality", "720p60"))
     if cfg.get("default_mode") not in MODES:
@@ -284,6 +315,11 @@ def validate(raw: dict) -> tuple[dict, list[str]]:
     return cfg, notes
 
 
+def _kept(path: Path) -> str:
+    backup = keep_broken_copy(path)
+    return f"; your version is kept in {backup.name}" if backup else ""
+
+
 def load() -> tuple[dict, list[str]]:
     """Read config.json, add keys introduced by newer versions and write it back."""
     raw: dict = {}
@@ -291,12 +327,14 @@ def load() -> tuple[dict, list[str]]:
     try:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            notes.append(f"{CONFIG_FILE.name}: expected a JSON object, using defaults")
+            notes.append(f"{CONFIG_FILE.name}: expected a JSON object, using defaults"
+                         + _kept(CONFIG_FILE))
             raw = {}
     except FileNotFoundError:
         pass
     except Exception as exc:  # noqa: BLE001 - a broken config must not stop the program
-        notes.append(f"{CONFIG_FILE.name} could not be read ({exc}), using defaults")
+        notes.append(f"{CONFIG_FILE.name} could not be read ({exc}), using defaults"
+                     + _kept(CONFIG_FILE))
     cfg, problems = validate(raw)
     notes += problems
     set_log_size(cfg["log_keep_mb"])
@@ -345,7 +383,7 @@ def load_favourites() -> list[dict]:
         save_favourites(DEFAULT_FAVOURITES)
         return list(DEFAULT_FAVOURITES)
     except Exception:  # noqa: BLE001
-        pass
+        keep_broken_copy(FAVOURITES_FILE)  # the next save would overwrite the whole list
     return list(DEFAULT_FAVOURITES)
 
 

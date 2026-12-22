@@ -15,11 +15,18 @@ APP = "streamhub"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / APP
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / APP
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
 CONFIG_FILE = CONFIG_DIR / "config.json"
 FAVOURITES_FILE = CONFIG_DIR / "favorites.json"
 STATE_FILE = CONFIG_DIR / "streams.json"
 LOG_FILE = STATE_DIR / "streamhub.log"
 VENV_DIR = DATA_DIR / "venv"
+SUBS_DIR = CACHE_DIR / "subtitles"
+
+VIDEO_SUFFIXES = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg",
+                  ".wmv", ".flv", ".ogv", ".3gp", ".vob"}
+AUDIO_SUFFIXES = {".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".aac", ".wma"}
+FOLDER_LIMIT = 500  # files taken from one folder
 
 TS_PACKET = 188
 # How much of ffmpeg's stdout asyncio may buffer for us. Keep it small: a large buffer lets ffmpeg
@@ -80,8 +87,20 @@ def fmt_rate(bytes_per_second) -> str:
 def safe_filename(name: str, fallback: str = "stream") -> str:
     """Make a title usable as a file name on any filesystem."""
     cleaned = re.sub(r"[^\w\s.\-()\[\]]", "", str(name or ""), flags=re.UNICODE).strip()
-    cleaned = re.sub(r"\s+", " ", cleaned)[:120].strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned)[:120]
+    # The limit on a file name is 255 *bytes*, and a Cyrillic letter takes two of them.
+    cleaned = cleaned.encode("utf-8")[:180].decode("utf-8", "ignore").strip(" .")
     return cleaned or fallback
+
+
+def keep_broken_copy(path: Path) -> Path | None:
+    """Set an unreadable file aside, so writing defaults does not destroy what the user had."""
+    try:
+        backup = path.with_name(path.name + ".broken")
+        shutil.copy2(path, backup)
+        return backup
+    except OSError:
+        return None
 
 
 # ───────────────────────────── network ─────────────────────────────
@@ -122,8 +141,38 @@ def _trim_url(url: str) -> str:
     return url
 
 
+def _natural_key(path: Path) -> list:
+    """Sort "episode 2" before "episode 10"."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.split(r"(\d+)", str(path).lower()) if part]
+
+
+def media_files(folder: Path, limit: int = FOLDER_LIMIT) -> list[Path]:
+    """Videos and music in a folder and its direct subfolders (a season, an album), in order."""
+    def scan(place: Path) -> tuple[list[Path], list[Path]]:
+        files, folders = [], []
+        try:
+            for entry in place.iterdir():
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir():
+                    folders.append(entry)
+                elif entry.suffix.lower() in VIDEO_SUFFIXES | AUDIO_SUFFIXES:
+                    files.append(entry)
+        except OSError:
+            pass
+        return sorted(files, key=_natural_key), sorted(folders, key=_natural_key)
+
+    found, folders = scan(folder)
+    for sub in folders[:100]:
+        if len(found) >= limit:
+            break
+        found += scan(sub)[0]
+    return found[:limit]
+
+
 def extract_urls(text) -> list[str]:
-    """Pull links and existing file paths out of pasted text, however messy."""
+    """Pull links, existing files and folders of media out of pasted text, however messy."""
     found: list[str] = []
     for line in str(text or "").splitlines():
         line = line.strip().strip("'\"")
@@ -131,11 +180,15 @@ def extract_urls(text) -> list[str]:
             continue
         if not line.lower().startswith(("http://", "https://")):
             try:
-                path = Path(line).expanduser()
+                # Absolute, because the queue outlives the folder the program was started from.
+                path = Path(os.path.abspath(Path(line).expanduser()))
+                if path.is_dir():
+                    found += [str(p) for p in media_files(path)]
+                    continue
                 if path.exists():
                     found.append(str(path))
                     continue
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
         found += [_trim_url(u) for u in _URL_RE.findall(line)]
     seen, result = set(), []
@@ -151,12 +204,25 @@ def video_id(url: str) -> str | None:
     return match.group(1) if match else None
 
 
+_CHANNEL_RE = re.compile(
+    r"(https?://(?:www\.|m\.)?youtube\.com/(?:@[^/?#]+|(?:channel|c|user)/[^/?#]+))(?:/featured)?/?(?:[?#].*)?$",
+    re.IGNORECASE)
+
+
+def playlist_target(url: str) -> str:
+    """A bare channel address lists tabs, not videos, so ask for its videos tab."""
+    match = _CHANNEL_RE.match(url or "")
+    return match.group(1) + "/videos" if match else url
+
+
 def is_playlist_url(url: str) -> bool:
     """Does this look like a playlist or a channel tab worth expanding into a queue?"""
     low = (url or "").lower()
     if not low.startswith(("http://", "https://")):
         return False
-    if "list=" in low or "/playlist" in low:
+    if re.search(r"[?&]list=", low) or "/playlist" in low:
+        return True
+    if _CHANNEL_RE.match(low):
         return True
     return bool(re.search(r"/(channel|user|c)/[^/]+/(videos|streams|shorts)", low)
                 or re.search(r"/@[^/]+/(videos|streams|shorts)", low))
@@ -166,9 +232,12 @@ def is_playlist_url(url: str) -> bool:
 
 async def run_capture(cmd: list[str], timeout: float) -> tuple[int, bytes, str]:
     """Run a command, capture stdout/stderr, never leave a stray process behind."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        stdin=asyncio.subprocess.DEVNULL, limit=1 << 26)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL, limit=1 << 26)
+    except FileNotFoundError:
+        raise RuntimeError(f"{cmd[0]} is not installed or not in PATH") from None
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:

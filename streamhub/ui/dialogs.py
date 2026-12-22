@@ -1,14 +1,13 @@
 """Modal screens: new stream, favourites, queue, settings, components, copy menu, help."""
 from __future__ import annotations
 
-import shutil
 import sys
 
-from rich.markup import escape
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Label, RichLog, Select, Static, TextArea
 
@@ -29,6 +28,7 @@ from ..maintenance import (
     KIND_LABEL,
     check_youtube,
     install_own_ytdlp,
+    js_runtime,
     tool_path,
     update_textual,
     update_ytdlp,
@@ -40,9 +40,25 @@ from ..stream import Stream
 from ..util import CONFIG_FILE, extract_urls, fmt_time, read_clipboard, short_version, tool_version
 from .help import HELP
 
+
+def escape(text) -> str:
+    """Make any text safe inside Textual markup.
+
+    rich.markup.escape is written for another parser and lets "[Official Video]" through, which
+    Textual then swallows as a tag.
+    """
+    safe = str(text).replace("\\[", "\\\u200b[").replace("[", "\\[")
+    return safe + "\u200b" if safe.endswith("\\") else safe
+
+
+def is_set(value) -> bool:
+    """Has something been picked in a Select? (Its "nothing" marker is an object, not None.)"""
+    return isinstance(value, str) and bool(value)
+
+
 # The same physical keys on a Russian keyboard layout, so the hotkeys work without switching.
 ALT_LAYOUT = {
-    "a": "ф", "b": "и", "c": "с", "d": "в", "e": "у", "f": "а", "i": "ш", "k": "л", "l": "д",
+    "a": "ф", "b": "и", "c": "с", "d": "в", "e": "у", "f": "а", "h": "р", "i": "ш", "k": "л", "l": "д",
     "m": "ь", "n": "т", "o": "щ", "p": "з", "r": "к", "s": "ы", "t": "е", "u": "г", "v": "м",
     "w": "ц", "x": "ч", "y": "н", "K": "Л", "Q": "Й", "R": "К", "S": "Ы",
 }
@@ -79,6 +95,17 @@ class PasteArea(TextArea):
                             severity="warning", timeout=8)
         else:
             self.app.notify(t("Clipboard is empty"), severity="warning")
+
+
+class PickTable(DataTable):
+    """A table that hands Enter to its dialog; DataTable keeps the key to itself."""
+
+    def __init__(self, on_enter, **kwargs):
+        super().__init__(cursor_type="row", zebra_stripes=True, **kwargs)
+        self.on_enter = on_enter
+
+    def action_select_cursor(self) -> None:
+        self.on_enter()
 
 
 class Confirm(ModalScreen):
@@ -134,6 +161,10 @@ class TextPrompt(ModalScreen):
         self.dismiss(None)
 
 
+def favourite_options(favourites: list[dict]) -> list[tuple[Content, str]]:
+    return [(Content(f"★ {f['title'][:48]}  ({f['url'][:45]})"), f["url"]) for f in favourites]
+
+
 class UrlDialog(ModalScreen):
     """Create a stream or append links to an existing one."""
 
@@ -151,7 +182,7 @@ class UrlDialog(ModalScreen):
     def compose(self) -> ComposeResult:
         title = (t("Add to the queue of stream #{id}", id=self.stream.id) if self.stream
                  else t("New stream"))
-        options = [(f"★ {f['title'][:48]}  ({f['url'][:45]})", f["url"]) for f in self.favourites]
+        options = favourite_options(self.favourites)
         with Vertical(id="dlg"):
             yield Label(f"[b]{title}[/b]")
             yield Label(t("Paste links (YouTube, Twitch, direct URLs), file paths, or pick a favourite:"))
@@ -197,7 +228,7 @@ class UrlDialog(ModalScreen):
             self.notify(t("Taken from the clipboard: {count}", count=len(urls)))
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.value in (None, Select.BLANK):
+        if not is_set(event.value):
             return
         if event.select.id == "fav_sel":
             self._insert_url(str(event.value))
@@ -223,7 +254,7 @@ class UrlDialog(ModalScreen):
         added = add_favourites([(u, u) for u in urls])
         self.favourites = load_favourites()
         self.query_one("#fav_sel", Select).set_options(
-            [(f"★ {f['title'][:48]}  ({f['url'][:45]})", f["url"]) for f in self.favourites])
+            favourite_options(self.favourites))
         self.notify(t("Saved to favourites (new: {count})", count=added))
 
     async def on_button_pressed(self, event) -> None:
@@ -235,7 +266,7 @@ class UrlDialog(ModalScreen):
             self.query_one("#urls", PasteArea).focus()
         elif which == "fav_ins":
             select = self.query_one("#fav_sel", Select)
-            if select.value and select.value != Select.BLANK:
+            if is_set(select.value):
                 self._insert_url(str(select.value))
             elif self.favourites:
                 self._insert_url(self.favourites[0]["url"])
@@ -251,7 +282,7 @@ class UrlDialog(ModalScreen):
         urls = extract_urls(self.query_one("#urls", PasteArea).text)
         if not urls:
             select = self.query_one("#fav_sel", Select)
-            if select.value and select.value != Select.BLANK:
+            if is_set(select.value):
                 urls = [str(select.value)]
         if not urls:
             self.notify(t("No links or file paths found"), severity="warning")
@@ -284,7 +315,7 @@ class FavouritesDialog(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(id="dlg"):
             yield Label(t("[b]★ Favourite links and channels[/b]  (file: ~/.config/streamhub/favorites.json)"))
-            yield DataTable(id="fav_table", cursor_type="row", zebra_stripes=True)
+            yield PickTable(self.action_play_new, id="fav_table")
             yield Label(t("Add a new entry:"))
             with Horizontal(id="fav_add_row"):
                 yield Input(placeholder=t("Title (optional)"), id="fav_title")
@@ -318,7 +349,7 @@ class FavouritesDialog(ModalScreen):
             pass
         table.clear()
         for index, favourite in enumerate(self.favourites):
-            table.add_row(str(index + 1), favourite["title"][:36], favourite["url"][:56],
+            table.add_row(str(index + 1), Text(favourite["title"][:36]), Text(favourite["url"][:56]),
                           key=str(index))
         if table.row_count:
             table.move_cursor(row=min(keep or 0, table.row_count - 1), animate=False)
@@ -459,6 +490,7 @@ class QueueDialog(ModalScreen):
         *kb("d", "remove", "Remove"),
         *kb("w", "up", "Up"),
         *kb("s", "down", "Down"),
+        *kb("h", "shuffle", "Shuffle"),
         *kb("b", "to_fav", "To favourites"),
     ]
 
@@ -472,13 +504,14 @@ class QueueDialog(ModalScreen):
         with Vertical(id="dlg"):
             yield Label(t("[b]Queue of stream #{id} — {name}[/b]",
                           id=self.stream.id, name=escape(self.stream.name)))
-            yield Label(t("Enter — play · d — remove · w / s — move · b — to favourites"))
-            yield DataTable(id="q_table", cursor_type="row", zebra_stripes=True)
+            yield Label(t("Enter — play · d — remove · w / s — move · h — shuffle · b — to favourites"))
+            yield PickTable(self.action_jump, id="q_table")
             with Horizontal(id="btns"):
                 yield Button(t("▶ Play (Enter)"), variant="success", id="jump")
                 yield Button(t("Remove (d)"), variant="error", id="remove")
                 yield Button(t("Up (w)"), id="up")
                 yield Button(t("Down (s)"), id="down")
+                yield Button(t("Shuffle (h)"), id="shuffle")
                 yield Button(t("Close (Esc)"), id="close")
 
     def on_mount(self) -> None:
@@ -502,8 +535,8 @@ class QueueDialog(ModalScreen):
             state = (item.error[:22] if item.error else
                      (t("played") if item.done else
                       (t("current") if index == self.stream.current else t("queued"))))
-            table.add_row(str(index + 1), mark, (item.title or item.url)[:58],
-                          fmt_time(item.duration) if item.duration else "—", state, key=str(index))
+            table.add_row(str(index + 1), mark, Text((item.title or item.url)[:58]),
+                          fmt_time(item.duration) if item.duration else "—", Text(state), key=str(index))
         if table.row_count:
             table.move_cursor(row=max(0, min(keep, table.row_count - 1)), animate=False)
 
@@ -518,10 +551,13 @@ class QueueDialog(ModalScreen):
 
     def action_jump(self) -> None:
         index = self._index()
-        if index is None:
-            return
-        if self.stream.queue_jump(index):
-            self.dismiss({"respawn": True, "changed": True})
+        if index is not None and index < len(self.stream.items):
+            self.dismiss({"respawn": True, "changed": True, "jump": index})
+
+    def action_shuffle(self) -> None:
+        if self.stream.queue_shuffle():
+            self.changed = True
+            self._reload()
 
     def action_remove(self) -> None:
         index = self._index()
@@ -562,7 +598,7 @@ class QueueDialog(ModalScreen):
 
     def on_button_pressed(self, event) -> None:
         {"jump": self.action_jump, "remove": self.action_remove, "up": self.action_up,
-         "down": self.action_down}.get(event.button.id, self.action_close)()
+         "down": self.action_down, "shuffle": self.action_shuffle}.get(event.button.id, self.action_close)()
 
 
 class SettingsDialog(ModalScreen):
@@ -654,7 +690,7 @@ class ComponentsDialog(ModalScreen):
         colour = {"error": "red", "warn": "yellow"}.get(level, "white")
         try:
             self.query_one("#comp_log", RichLog).write(
-                Text.from_markup(f"[{colour}]{escape(str(message))}[/{colour}]"))
+                Text(str(message), style=colour))
         except Exception:  # noqa: BLE001
             pass
         self.app.log_line(message, level)
@@ -666,11 +702,14 @@ class ComponentsDialog(ModalScreen):
         kind = ytdlp_install_kind(cfg)
         ffmpeg = short_version(await tool_version(cfg["ffmpeg"]))
         ffprobe = short_version(await tool_version(cfg["ffprobe"]))
-        runtime = t("not found")
-        for candidate in ("deno", "node", "bun"):
-            if shutil.which(candidate):
-                runtime = f"{candidate} {short_version(await tool_version(candidate))}"
-                break
+        found = await js_runtime()
+        if found is None:
+            runtime_text = t("not found") + t("  [red]— YouTube needs one: press o, 'Own copy' brings it[/red]")
+        else:
+            name, version, fresh = found
+            version = version.removeprefix(name).strip().split(" ")[0]
+            runtime_text = escape(f"{name} {version}") + ("" if fresh else t(
+                "  [red]— too old for yt-dlp: press o, 'Own copy' brings a newer one[/red]"))
         try:
             import textual
             textual_version = textual.__version__
@@ -684,9 +723,9 @@ class ComponentsDialog(ModalScreen):
         else:
             age_text = f"  [dim]({age} d)[/dim]"
         if cfg.get("cookies_from_browser"):
-            cookies = t("browser {name}", name=cfg["cookies_from_browser"])
+            cookies = t("browser {name}", name=escape(cfg["cookies_from_browser"]))
         elif cfg.get("cookies_file"):
-            cookies = t("file {path}", path=cfg["cookies_file"])
+            cookies = t("file {path}", path=escape(cfg["cookies_file"]))
         else:
             cookies = t("[yellow]not configured[/yellow] — the main cure for the bot check "
                         "(settings, key o)")
@@ -698,9 +737,7 @@ class ComponentsDialog(ModalScreen):
               path=escape(tool_path(cfg["ytdlp"]))),
             f"[b]ffmpeg[/b]      {escape(ffmpeg)}",
             f"[b]ffprobe[/b]     {escape(ffprobe)}",
-            f"[b]JS runtime[/b]  {escape(runtime)}" + (
-                "" if runtime != t("not found") else
-                t("  [red]— without it YouTube often refuses: sudo apt install nodejs[/red]")),
+            f"[b]JS runtime[/b]  {runtime_text}",
             f"[b]textual[/b]     {textual_version}   [dim]python {sys.version.split()[0]}[/dim]",
             t("[b]Cookies[/b]     {state}", state=cookies),
             t("[b]IPv4 only[/b]   {flag} · {gap}s between yt-dlp calls",
@@ -800,10 +837,10 @@ class CopyDialog(ModalScreen):
         with Vertical(id="dlg"):
             yield Label(t("[b]Copy — stream #{id} ({name})[/b]  [dim](address already copied)[/dim]",
                           id=self.stream.id, name=escape(self.stream.name)))
-            yield Button(f"[1] {t('Stream address')}:  {self.stream_url}",
+            yield Button(Content(f"[1] {t('Stream address')}:  {self.stream_url}"),
                          variant="success", id="cp_stream")
             if self.source_url:
-                yield Button(f"[2] {t('Source link')}:  {self.source_url[:68]}",
+                yield Button(Content(f"[2] {t('Source link')}:  {self.source_url[:68]}"),
                              variant="primary", id="cp_source")
             yield Button(f"[3] {t('mpv command')}:  {self.mpv[:60]}…", id="cp_mpv")
             yield Button(f"[4] {t('Playlist')}:  {self.playlist_url}", id="cp_m3u")

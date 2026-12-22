@@ -25,7 +25,7 @@ rather than starting itself again.
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "port": 8888,
   "host": "192.168.1.50",
   "uptime": 3714,
@@ -82,10 +82,16 @@ configured, or a wrong one).
 | `POST` | `/api/streams/<id>/restart` | — | restart the current item with fresh links |
 | `POST` | `/api/streams/<id>/record` | `{}` toggles, `{"on": true}` forces | recording on/off |
 | `POST` | `/api/streams/<id>/seek` | `{"delta": -60}` | seek within the item |
+| `POST` | `/api/streams/<id>/add` | `{"urls": ["…"]}` | add links to the queue |
+| `POST` | `/api/streams/<id>/jump` | `{"index": 3}` | play this queue item (counted from 0) |
+| `POST` | `/api/streams/<id>/remove` | `{"index": 3}` | remove a queue item |
+| `POST` | `/api/streams/<id>/shuffle` | — | shuffle what comes after the current item |
+| `POST` | `/api/streams/<id>/set` | any of `quality`, `mode`, `subtitles`, `repeat`, `name` | change settings; what is playing continues from the same place |
 | `GET` | `/api/streams/<id>` | — | that stream's snapshot |
 | `DELETE` | `/api/streams/<id>` | — | delete the stream and its queue |
 
-Every write answers `{"ok": true, "stream": {…}}` with the snapshot after the change.
+Every write answers `{"ok": true, "stream": {…}}` with the snapshot after the change. A request that
+makes no sense is answered with `400` and `{"error": "…"}`.
 
 ```bash
 TOKEN=secret HOST=192.168.1.50:8888

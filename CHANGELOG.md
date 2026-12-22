@@ -4,6 +4,55 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.2.0] — 2026-12-22
+
+### Added
+
+- **Watch in the browser.** The web page plays any stream itself (video and radio), no VLC needed.
+  The player is mpegts.js, shipped with the program.
+- **Subtitles drawn into the picture** (**t**): YouTube captions including the automatic
+  translation, `.srt`/`.ass`/`.vtt` files next to a movie (old windows-1251 ones too) and text
+  tracks inside `.mkv`. New settings `subtitle_languages` and `subtitle_size`, `--subtitles ru`.
+- **Repeat** (**w**, `--repeat`) and **shuffle** (**h** in the queue window).
+- **A folder is a queue**: paste its path to play everything inside, episodes in natural order.
+- **The web page is a full remote**: previous/next, seeking, quality, mode, subtitles, repeat, the
+  queue itself, adding links and deleting streams. It speaks the language of the interface.
+- API: `add`, `jump`, `remove`, `shuffle` and `set` actions.
+- "Own copy of yt-dlp" brings its own JavaScript runtime (deno) — no sudo, no old node from apt.
+- A bare channel link (`youtube.com/@name`) becomes a queue of its videos, and
+  `watch?v=X&list=Y` starts from X instead of the top of the list.
+
+### Fixed
+
+- **Enter did nothing in the favourites and queue windows**: the table kept the key to itself.
+- **x264 + mkv recordings were empty** while the screen said REC, and so were recordings with a long
+  Cyrillic title or a quote in the folder name. A failed recording is now reported.
+- **Recording froze when the only viewer paused the player.**
+- **Two quick "next" presses could start two ffmpeg processes** for one stream.
+- **A typo in `config.json`, `favorites.json` or `streams.json` wiped the file.** The unreadable
+  version is now kept as `*.broken`.
+- The next queue item was requested from YouTube again every 150 seconds for as long as the current
+  one played, and every 5 seconds after a failure — a good way to earn the bot check. Links are now
+  fetched once, shortly before they are needed.
+- Age-restricted videos were mistaken for the bot check. They and private, removed or
+  region-locked videos are skipped at once instead of being retried five times.
+- "Own copy" and updates installed yt-dlp without its JavaScript solver; a runtime too old for
+  yt-dlp was reported as fine.
+- StreamHub refused to start without node or yt-dlp, although it can install the latter itself.
+- Direct links to media files were re-encoded for nothing and reported as having no sound.
+- Titles with square brackets (`[Official Video]`) lost words or crashed the window.
+- The "new stream" window with nothing entered created a stream called `Select.NULL`.
+- "copy link" on the web page never worked outside localhost.
+- The API dropped the connection on malformed input, answered `ok` to unknown actions and took a
+  single link given as a string apart into letters.
+- Playlists and the web page use the address the client came to, which matters with a VPN.
+- The playback position is saved every 30 seconds, not only on a clean exit.
+- `--record` was ignored without `--headless`; `--port` and `--mode` leaked into the saved settings;
+  ports near 65535 crashed; saving any setting restarted the server after a port fallback.
+- Player speeds in `/status` were always zero in headless mode.
+- The install instructions pointed at a PyPI package that does not exist; they use GitHub now.
+- Alternating ffmpeg warnings no longer flood the journal.
+
 ## [0.1.2] — 2026-12-06
 
 ### Fixed

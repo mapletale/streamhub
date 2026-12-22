@@ -3,13 +3,14 @@
 Everything lives in `~/.config/streamhub/config.json` (or `$XDG_CONFIG_HOME/streamhub/`).
 Press **o** inside StreamHub to edit it without leaving the program, **x** to reset it.
 
-Three rules the file follows:
+Four rules the file follows:
 
 * **Missing keys are added** on every start, so an upgrade never leaves you with a half-written
   config.
 * **Invalid values are clamped, not fatal.** A string where a number belongs, a typo in
   `allow_nets`, an unknown mode — StreamHub reports it in the journal and carries on with a sane
   value. (An earlier version crashed on a bad `allow_nets` entry; that is what this is for.)
+* **A file with a syntax error is kept** as `config.json.broken` and defaults are used.
 * **Unknown keys are dropped** the next time the file is written.
 
 ## Server
@@ -79,6 +80,18 @@ Three rules the file follows:
 | `x264_crf` | `26` | Lower is better quality and more bandwidth. |
 | `x264_maxrate_k` | `1400` | Bitrate ceiling in kbit/s (`bufsize` is twice this). |
 | `audio_bitrate_k` | `128` | AAC bitrate. |
+
+## Subtitles
+
+Pressing **t** (or the menu on the web page) turns them on for a stream. They are drawn into the
+picture, so the video is re-encoded even in `copy` mode. Not available for live streams.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `subtitle_languages` | `""` | Languages to switch between, for example `ru,en`. Empty: the interface language and English. |
+| `subtitle_size` | `22` | Text size. |
+
+## Encoding notes
 
 If the stream row shows the output rate in red, ffmpeg reported a speed below 1.0× — the server
 cannot encode in real time. Raise `x264_crf`, use a faster preset, lower the quality, or switch

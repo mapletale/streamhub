@@ -13,117 +13,57 @@ Everything is served from one port so there is exactly one firewall rule to reme
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
 import json
 import re
 import socket
 from html import escape as html_escape
+from pathlib import Path
+from urllib.parse import parse_qs
 
-from .config import MODE_LABEL
-from .util import fmt_time, lan_ip
+from .config import MODE_LABEL, MODES, QUALITIES, normalise_quality, subtitle_codes
+from .i18n import language, t
+from .subtitles import choices as subtitle_choices
+from .util import extract_urls, fmt_time, lan_ip
 
 MAX_BODY = 64 * 1024
 
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>StreamHub</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
- :root {{ color-scheme: dark light; --bg:#15171c; --fg:#dfe3ea; --dim:#8b93a1; --line:#2a2f38;
-          --card:#1b1f27; --accent:#6cb6ff; --ok:#5fd97a; --warn:#e3c171; --err:#ff7b72; }}
- @media (prefers-color-scheme: light) {{
-   :root {{ --bg:#f6f7f9; --fg:#1d2128; --dim:#5d6672; --line:#dfe3e8; --card:#fff; --accent:#0969da; }} }}
- * {{ box-sizing: border-box }}
- body {{ background:var(--bg); color:var(--fg); margin:0; padding:18px;
-        font:15px/1.5 system-ui,Segoe UI,DejaVu Sans,sans-serif }}
- header {{ display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:14px }}
- h1 {{ font-size:20px; margin:0 }} .dim {{ color:var(--dim) }}
- a {{ color:var(--accent); text-decoration:none }} a:hover {{ text-decoration:underline }}
- .grid {{ display:grid; gap:12px; grid-template-columns:repeat(auto-fill,minmax(330px,1fr)) }}
- .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px }}
- .row {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap }}
- .badge {{ font-size:12px; padding:2px 8px; border-radius:999px; border:1px solid var(--line) }}
- .on {{ color:var(--ok) }} .warn {{ color:var(--warn) }} .err {{ color:var(--err) }}
- .title {{ font-weight:600; margin:6px 0 2px; overflow-wrap:anywhere }}
- .bar {{ height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:8px 0 4px }}
- .bar i {{ display:block; height:100%; background:var(--accent) }}
- code {{ background:var(--line); padding:2px 6px; border-radius:4px; font-size:13px;
-         overflow-wrap:anywhere }}
- button {{ font:inherit; font-size:13px; padding:4px 10px; border-radius:6px; cursor:pointer;
-           border:1px solid var(--line); background:transparent; color:var(--fg) }}
- button:hover {{ border-color:var(--accent); color:var(--accent) }}
- footer {{ margin-top:18px; color:var(--dim) }}
- .rec {{ color:var(--err); font-weight:600 }}
-</style></head><body>
-<header><h1>StreamHub</h1><span class="dim" id="sub">{host}</span></header>
-<div class="grid" id="grid"></div>
-<noscript><p>JavaScript is off — use <a href="/playlist.m3u">/playlist.m3u</a> or
-<a href="/status">/status</a>.</p></noscript>
-<footer>
- <p>All streams: <a href="/playlist.m3u">/playlist.m3u</a> · JSON: <a href="/status">/status</a>{metrics}</p>
- <p class="dim">On a weak machine: <code>{mpv}</code></p>
-</footer>
-<script>
-const TOKEN = {token};
-const states = {{streaming:["playing","on"],paused:["paused","warn"],noclients:["idle","dim"],
- waiting:["waiting for a player","dim"],idle:["paused, nobody watching","warn"],
- resolving:["resolving","warn"],retry:["retrying","warn"],finished:["finished","dim"],
- error:["error","err"],stopped:["stopped","dim"]}};
-function fmt(s) {{ if (s==null) return ""; s=Math.max(0,Math.floor(s));
- const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
- return h? `${{h}}:${{String(m).padStart(2,"0")}}:${{String(x).padStart(2,"0")}}`
-         : `${{m}}:${{String(x).padStart(2,"0")}}`; }}
-function mb(n) {{ return (n/1048576).toFixed(1)+" MB"; }}
-async function act(id, what) {{
-  await fetch(`/api/streams/${{id}}/${{what}}`, {{method:"POST",
-    headers: TOKEN ? {{"X-StreamHub-Token": TOKEN}} : {{}}}});
-  setTimeout(refresh, 250);
-}}
-async function addUrl() {{
-  const url = prompt("Link to play (YouTube, Twitch, direct URL…)");
-  if (!url) return;
-  await fetch("/api/streams", {{method:"POST", headers: Object.assign({{"Content-Type":"application/json"}},
-    TOKEN ? {{"X-StreamHub-Token": TOKEN}} : {{}}), body: JSON.stringify({{urls:[url]}})}});
-  setTimeout(refresh, 400);
-}}
-function card(s) {{
-  const [label, cls] = states[s.state] || [s.state, "dim"];
-  const pos = s.live ? "live " + fmt(s.pos) : (s.duration ? fmt(s.pos)+" / "+fmt(s.duration) : fmt(s.pos));
-  const pct = (s.duration && s.pos) ? Math.min(100, 100*s.pos/s.duration) : 0;
-  const ctl = TOKEN ? `<div class="row" style="margin-top:10px">
-      <button onclick="act(${{s.id}},'start')">start</button>
-      <button onclick="act(${{s.id}},'stop')">stop</button>
-      <button onclick="act(${{s.id}},'skip')">next</button>
-      <button onclick="act(${{s.id}},'record')">${{s.recording ? "stop rec" : "record"}}</button>
-    </div>` : "";
-  return `<div class="card">
-    <div class="row"><b>#${{s.id}}</b><span class="badge ${{cls}}">${{label}}</span>
-      <span class="dim">${{s.quality}} · ${{s.mode}}</span>
-      <span class="dim">${{s.clients.length}} player(s)</span>
-      ${{s.recording ? '<span class="rec">● REC '+mb(s.record_bytes)+'</span>' : ''}}</div>
-    <div class="title">${{(s.title||s.name||"").replace(/[<>&]/g,"")}}</div>
-    ${{s.duration ? `<div class="bar"><i style="width:${{pct}}%"></i></div>` : ""}}
-    <div class="dim">${{pos}}${{s.error ? ' · <span class="err">'+s.error.replace(/[<>&]/g,"")+'</span>' : ''}}</div>
-    <div class="row" style="margin-top:8px">
-      <a href="${{s.path}}">${{s.path}}</a> · <a href="${{s.path}}.m3u">m3u</a>
-      <button onclick="navigator.clipboard.writeText('${{s.url}}')">copy link</button></div>
-    ${{ctl}}</div>`;
-}}
-async function refresh() {{
-  try {{
-    const r = await fetch("/status", {{cache:"no-store"}});
-    const d = await r.json();
-    const list = Object.values(d.streams).sort((a,b)=>a.id-b.id);
-    document.getElementById("sub").textContent =
-      `http://${{d.host}}:${{d.port}} · ${{list.length}} stream(s) · v${{d.version}}`;
-    document.getElementById("grid").innerHTML = list.length ? list.map(card).join("")
-      : '<p class="dim">No streams yet — create one in the StreamHub window (key n or p).</p>'
-        + (TOKEN ? '<p><button onclick="addUrl()">+ add a link</button></p>' : '');
-    if (TOKEN && list.length) document.getElementById("grid").insertAdjacentHTML("beforeend",
-      '<div class="card"><button onclick="addUrl()">+ new stream from a link</button></div>');
-  }} catch (e) {{ document.getElementById("sub").textContent = "connection lost"; }}
-}}
-refresh(); setInterval(refresh, 3000);
-</script></body></html>"""
+
+class BadRequest(ValueError):
+    """The API was asked for something that makes no sense; the text goes back to the caller."""
+
+
+WEB_DIR = Path(__file__).with_name("web")
+
+
+def page_strings() -> dict[str, str]:
+    """Everything the web page says, in the language of the interface."""
+    return {
+        "state_streaming": t("playing"), "state_paused": t("paused"),
+        "state_noclients": t("no players"), "state_waiting": t("waiting for a player"),
+        "state_idle": t("paused, nobody watching"), "state_resolving": t("getting links"),
+        "state_retry": t("retrying"), "state_finished": t("finished"), "state_error": t("error"),
+        "state_stopped": t("stopped"),
+        "watch": t("Watch here"), "copy": t("Copy link"), "copied": t("Link copied"),
+        "start": t("Start"), "stop": t("Stop"), "prev": t("Previous"), "next": t("Next in queue"),
+        "record": t("Record"), "stop_rec": t("Stop recording"), "repeat": t("Repeat"),
+        "quality": t("Quality"), "mode": t("Mode"), "subtitles": t("Subtitles"),
+        "no_subtitles": t("No subtitles"), "add_link": t("+ Add link"), "del": t("Delete"),
+        "new_stream": t("+ New stream from a link"), "queue": t("Queue"), "shuffle": t("Shuffle"),
+        "players": t("Players"), "streams": t("Streams"), "live": t("live"), "close": t("Close"),
+        "ask_link": t("Link to play (YouTube, Twitch, direct URL…)"),
+        "sure": t("Delete this stream together with its queue?"),
+        "empty": t("No streams yet — create one in the StreamHub window (key n or p)."),
+        "lost": t("Connection lost"), "loading": t("loading…"), "ended": t("the stream has ended"),
+        "failed": t("Playback failed"),
+        "no_player": t("This browser cannot play the stream. Open the link in VLC instead."),
+    }
+
+
+def script_json(value) -> str:
+    """JSON that is safe inside a <script> element."""
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
 
 
 def mpv_command(ip: str, port: int, stream_id: int) -> str:
@@ -140,6 +80,12 @@ class HttpServer:
         self.server: asyncio.AbstractServer | None = None
         self.port = int(hub.cfg["base_port"])
         self.networks = self._parse_networks(hub.cfg)
+        self.requested: tuple[str, int] | None = None
+
+    def wanted(self) -> tuple[str, int]:
+        """The address the configuration asks for; ``--port`` wins for this run without being saved."""
+        cfg = self.hub.cfg
+        return cfg["bind"], int(cfg.get("run_port") or cfg["base_port"])
 
     # ───────────────────────────── lifecycle ─────────────────────────────
     @staticmethod
@@ -163,9 +109,10 @@ class HttpServer:
         if self.server is not None:
             return
         cfg = self.hub.cfg
-        base = int(cfg["base_port"])
+        self.requested = self.wanted()
+        base = self.requested[1]
         last_error = None
-        for port in range(base, base + int(cfg["port_fallback"]) + 1):
+        for port in range(base, min(base + int(cfg["port_fallback"]), 65535) + 1):
             try:
                 self.server = await asyncio.start_server(
                     self._on_client, cfg["bind"], port, limit=1 << 16)
@@ -236,7 +183,7 @@ class HttpServer:
     def playlist(self, streams, host: str) -> bytes:
         lines = ["#EXTM3U"]
         for stream in streams:
-            title = stream.item.title if stream.item else stream.name
+            title = " ".join((stream.item.title if stream.item else stream.name).split())
             lines.append(f"#EXTINF:-1,Stream #{stream.id} "
                          f"({stream.quality}/{MODE_LABEL[stream.mode]}) — {title}")
             lines.append("#EXTVLCOPT:network-caching=3000")
@@ -244,15 +191,34 @@ class HttpServer:
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     def index_html(self, host: str) -> bytes:
-        token = self.hub.cfg.get("api_token") or ""
+        cfg = self.hub.cfg
         first = min(self.hub.streams) if self.hub.streams else 1
-        page = PAGE.format(
-            host=html_escape(f"http://{host}:{self.port}"),
-            metrics=" · <a href=\"/metrics\">/metrics</a>" if self.hub.cfg.get("metrics") else "",
-            mpv=html_escape(mpv_command(host, self.port, first)),
-            token=json.dumps(token),
-        )
-        return page.encode("utf-8")
+        values = {
+            "LANG": language(),
+            "HOST": html_escape(f"http://{host}:{self.port}"),
+            "METRICS": " · <a href=\"/metrics\">/metrics</a>" if cfg.get("metrics") else "",
+            "MPV": html_escape(mpv_command(host, self.port, first)),
+            "TOKEN": script_json((cfg.get("api_token") or "").strip()),
+            "STRINGS": script_json(page_strings()),
+            "QUALITIES": script_json(QUALITIES),
+            "MODES": script_json(MODE_LABEL),
+            "SUBTITLES": script_json(subtitle_choices(cfg)),
+        }
+        page = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        return re.sub(r"__([A-Z]+)__", lambda m: values.get(m[1], m[0]), page).encode("utf-8")
+
+    @staticmethod
+    def public_host(headers: dict) -> str:
+        """The address links should use: the one the client itself came to.
+
+        A machine with a VPN or docker has several, and lan_ip() can only guess. Localhost is no
+        good on another machine, so there the guess is still better.
+        """
+        match = re.fullmatch(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::\d+)?", headers.get("host", ""))
+        host = match.group(1) if match else ""
+        if not host or host.lower() in ("localhost", "[::1]") or host.startswith("127."):
+            return lan_ip()
+        return host
 
     def metrics(self) -> bytes:
         lines = [
@@ -292,9 +258,8 @@ class HttpServer:
             return False
         given = headers.get("x-streamhub-token", "")
         if not given:
-            match = re.search(r"(?:^|&)token=([^&]+)", query or "")
-            given = match.group(1) if match else ""
-        return given == token
+            given = parse_qs(query or "").get("token", [""])[0]
+        return hmac.compare_digest(given.encode("utf-8", "replace"), token.encode("utf-8", "replace"))
 
     async def _handle_api(self, writer, method: str, path: str, query: str,
                           headers: dict, body: bytes) -> bool:
@@ -318,17 +283,38 @@ class HttpServer:
             except ValueError:
                 self._json(writer, {"error": "body is not valid JSON"}, "400 Bad Request")
                 return True
+        try:
+            if not isinstance(payload, dict):
+                raise BadRequest("body must be a JSON object")
+            return await self._dispatch_api(writer, method, path, payload)
+        except BadRequest as error:
+            self._json(writer, {"error": str(error)}, "400 Bad Request")
+            return True
 
+    @staticmethod
+    def _urls(payload: dict) -> list[str]:
+        urls = payload.get("urls") or payload.get("url") or []
+        urls = [urls] if isinstance(urls, str) else urls
+        if not isinstance(urls, list):
+            raise BadRequest("urls must be a list of links")
+        found: list[str] = []
+        for url in urls:
+            text = str(url).strip()
+            found += extract_urls(text) or ([text] if text.startswith("/") else [])
+        if not found:
+            raise BadRequest("no urls given")
+        return found
+
+    async def _dispatch_api(self, writer, method: str, path: str, payload: dict) -> bool:
+        hub = self.hub
         if method == "POST" and path == "/api/streams":
-            urls = payload.get("urls") or ([payload["url"]] if payload.get("url") else [])
-            urls = [str(u).strip() for u in urls if str(u).strip()]
-            if not urls:
-                self._json(writer, {"error": "no urls given"}, "400 Bad Request")
-                return True
+            urls = self._urls(payload)
             quality, mode = hub.cfg["default_quality"], hub.cfg["default_mode"]
             preset = hub.cfg["presets"].get(str(payload.get("preset") or ""))
             if preset:
                 quality, mode = preset["quality"], preset["mode"]
+            if payload.get("mode") and payload["mode"] not in MODES:
+                raise BadRequest(f"mode must be one of {', '.join(MODES)}")
             stream = hub.new_stream(urls, payload.get("quality") or quality,
                                     payload.get("mode") or mode, payload.get("name"))
             await stream.start()
@@ -357,8 +343,7 @@ class HttpServer:
         self._json(writer, {"error": "unknown endpoint"}, "404 Not Found")
         return True
 
-    @staticmethod
-    async def _run_action(stream, action: str, payload: dict) -> None:
+    async def _run_action(self, stream, action: str, payload: dict) -> None:
         if action == "start":
             await stream.start()
         elif action == "stop":
@@ -373,7 +358,55 @@ class HttpServer:
             await stream.set_recording(not stream.recording
                                        if "on" not in payload else bool(payload["on"]))
         elif action == "seek":
-            await stream.seek(float(payload.get("delta", 60)))
+            try:
+                delta = float(payload.get("delta", 60))
+            except (TypeError, ValueError):
+                raise BadRequest("delta must be a number of seconds") from None
+            if delta != delta or abs(delta) > 1e6:
+                raise BadRequest("delta must be a number of seconds")
+            error = await stream.seek(delta)
+            if error:
+                raise BadRequest(error)
+        elif action == "add":
+            await self.hub.enqueue(stream, self._urls(payload))
+        elif action == "shuffle":
+            stream.queue_shuffle()
+        elif action in ("jump", "remove"):
+            index = payload.get("index")
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(stream.items):
+                raise BadRequest("index must be the number of a queue item, starting from 0")
+            if action == "jump":
+                await stream.jump(index)
+            elif stream.queue_remove(index) and stream.active:
+                await stream.respawn()
+        elif action == "set":
+            await self._change(stream, payload)
+        else:
+            raise BadRequest(f"unknown action '{action}'")
+
+    @staticmethod
+    async def _change(stream, payload: dict) -> None:
+        """Change settings of a stream; what is playing now restarts from the same place if needed."""
+        before = (stream.quality, stream.mode, stream.subtitles)
+        if "mode" in payload and payload["mode"] not in MODES:
+            raise BadRequest(f"mode must be one of {', '.join(MODES)}")
+        subtitles = str(payload.get("subtitles") or "")
+        if subtitles and not subtitle_codes(subtitles):
+            raise BadRequest("subtitles must be a language code such as ru, or empty")
+        if "quality" in payload:
+            stream.quality = normalise_quality(payload["quality"])
+        if "mode" in payload:
+            stream.mode = payload["mode"]
+        if "subtitles" in payload:
+            stream.subtitles = (subtitle_codes(subtitles) or [""])[0]
+        if "repeat" in payload:
+            stream.repeat = bool(payload["repeat"])
+        if payload.get("name"):
+            stream.name = str(payload["name"])[:60]
+        if (stream.quality, stream.mode, stream.subtitles) != before:
+            stream.drop_cache()
+            if stream.proc is not None:
+                await stream.respawn()
 
     # ───────────────────────────── request handling ─────────────────────────────
     async def _on_client(self, reader, writer) -> None:
@@ -416,7 +449,7 @@ class HttpServer:
         except (ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
             body = b""
 
-        host = lan_ip()
+        host = self.public_host(headers)
         try:
             if await self._handle_api(writer, method, path, query, headers, body):
                 await writer.drain()
@@ -454,6 +487,12 @@ class HttpServer:
                                   "audio/x-mpegurl; charset=utf-8")
                     await writer.drain()
                     return
+
+            if path == "/player.js":
+                script = await asyncio.to_thread((WEB_DIR / "mpegts.js").read_bytes)
+                self._respond(writer, script, "text/javascript; charset=utf-8")
+                await writer.drain()
+                return
 
             if path in ("/favicon.ico", "/robots.txt"):
                 self._respond(writer, b"", status="404 Not Found")

@@ -6,12 +6,57 @@ why StreamHub can install its own copy into a private virtualenv — no sudo, no
 """
 from __future__ import annotations
 
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from .resolve import BotCheckError, forget, reset_state, resolve, sticky_args
 from .util import VENV_DIR, run_capture, tool_version
+
+# The bare package cannot solve YouTube's JavaScript challenges: the solver (yt-dlp-ejs) is in
+# "default". The "deno" extra brings the JavaScript runtime itself, no sudo needed.
+YTDLP_SPEC = "yt-dlp[default]"
+YTDLP_OWN_SPEC = "yt-dlp[default,deno]"
+TEXTUAL_SPEC = "textual>=8.0,<9.0"
+# Older runtimes are ignored by yt-dlp; Ubuntu 24.04 still ships node 18.
+MIN_RUNTIME = {"deno": (2, 3, 0), "node": (22, 0, 0), "bun": (1, 2, 11)}
+
+
+def own_deno() -> str | None:
+    path = VENV_DIR / "bin" / "deno"
+    return str(path) if path.exists() else None
+
+
+def runtime_too_old(name: str, version: str) -> bool:
+    numbers = re.search(r"(\d+)\.(\d+)\.(\d+)", version or "")
+    return bool(numbers and name in MIN_RUNTIME
+                and tuple(int(n) for n in numbers.groups()) < MIN_RUNTIME[name])
+
+
+async def js_runtime() -> tuple[str, str, bool] | None:
+    """The JavaScript runtime yt-dlp will use: ``(name, version, new enough)``."""
+    old = None
+    for name in ("deno", "node", "bun"):
+        command = own_deno() if name == "deno" and own_deno() else name
+        if not shutil.which(command):
+            continue
+        version = (await tool_version(command)).strip()
+        if not runtime_too_old(name, version):
+            return name, version, True
+        old = old or (name, version, False)
+    return old
+
+
+def _script_python(executable: str) -> str:
+    """The interpreter a pip-installed script belongs to; ours may live inside a pipx virtualenv."""
+    try:
+        with open(tool_path(executable), "rb") as handle:
+            first = handle.readline(300).decode("utf-8", "replace").strip()
+    except OSError:
+        return sys.executable
+    interpreter = first[2:].strip()
+    return interpreter if first.startswith("#!/") and Path(interpreter).exists() else sys.executable
 
 
 def venv_python(venv: Path = VENV_DIR) -> Path | None:
@@ -70,7 +115,9 @@ async def install_own_ytdlp(log) -> str | None:
     if python is None:
         return None
     log("installing the latest yt-dlp into StreamHub's own virtualenv (a minute or two) …")
-    rc, text = await _pip(python, ["install", "-q", "-U", "yt-dlp"])
+    rc, text = await _pip(python, ["install", "-q", "-U", YTDLP_OWN_SPEC])
+    if rc:  # there is no deno build for some machines (32-bit ARM, for example)
+        rc, text = await _pip(python, ["install", "-q", "-U", YTDLP_SPEC])
     for line in text.splitlines()[-3:]:
         if line.strip():
             log("pip: " + line.strip()[:160])
@@ -89,12 +136,14 @@ async def update_ytdlp(cfg, log) -> bool:
     log(f"updating yt-dlp ({KIND_LABEL.get(kind, kind)}), currently {before} …")
     if kind == "venv":
         python = venv_python()
-        rc, text = await _pip(python, ["install", "-q", "-U", "yt-dlp"]) if python else (1, "no venv")
+        spec = YTDLP_OWN_SPEC if own_deno() else YTDLP_SPEC
+        rc, text = await _pip(python, ["install", "-q", "-U", spec]) if python else (1, "no venv")
     elif kind == "pipx":
         rc, out, err = await run_capture(["pipx", "upgrade", "yt-dlp"], 900)
         text = (out.decode("utf-8", "replace") + err).strip()
     elif kind == "pip-user":
-        rc, text = await _pip(sys.executable, ["install", "-q", "-U", "--user", "yt-dlp"])
+        rc, text = await _pip(_script_python(executable),
+                              ["install", "-q", "-U", "--user", YTDLP_SPEC])
     elif kind == "binary":
         rc, out, err = await run_capture([executable, "-U"], 900)
         text = (out.decode("utf-8", "replace") + err).strip()
@@ -111,8 +160,11 @@ async def update_ytdlp(cfg, log) -> bool:
     if after != before:
         log(f"yt-dlp updated: {before} → {after}")
         return True
-    log(f"version unchanged ({after}) — it was already current", "warn")
-    return rc == 0
+    if rc:
+        log(f"the update failed, still on {after}", "error")
+        return False
+    log(f"version unchanged ({after}) — it was already current")
+    return True
 
 
 async def update_textual(log) -> bool:
@@ -122,13 +174,12 @@ async def update_textual(log) -> bool:
             "(for example: pipx upgrade streamhub-tv, or pip install -U textual)", "warn")
         return False
     log("updating textual …")
-    rc, text = await _pip(sys.executable, ["install", "-q", "-U", "textual"])
+    rc, text = await _pip(sys.executable, ["install", "-q", "-U", TEXTUAL_SPEC])
     for line in text.splitlines()[-3:]:
         if line.strip():
             log("pip: " + line.strip()[:160])
     if rc == 0:
-        log("textual updated; restart StreamHub to use it. If the interface misbehaves: "
-            f"{VENV_DIR}/bin/pip install 'textual<9'")
+        log("textual updated; restart StreamHub to use it")
     return rc == 0
 
 

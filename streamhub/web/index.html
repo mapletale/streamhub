@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="__LANG__"><head><meta charset="utf-8"><title>StreamHub</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ :root { color-scheme: dark light; --bg:#15171c; --fg:#dfe3ea; --dim:#8b93a1; --line:#2a2f38;
+         --card:#1b1f27; --accent:#6cb6ff; --ok:#5fd97a; --warn:#e3c171; --err:#ff7b72; }
+ @media (prefers-color-scheme: light) {
+   :root { --bg:#f6f7f9; --fg:#1d2128; --dim:#5d6672; --line:#dfe3e8; --card:#fff; --accent:#0969da;
+           --ok:#1a7f37; --warn:#8a6100; --err:#cf222e; } }
+ * { box-sizing: border-box }
+ body { background:var(--bg); color:var(--fg); margin:0; padding:18px;
+        font:15px/1.5 system-ui,Segoe UI,DejaVu Sans,sans-serif }
+ header { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:14px }
+ h1 { font-size:20px; margin:0 } .dim { color:var(--dim) }
+ a { color:var(--accent); text-decoration:none } a:hover { text-decoration:underline }
+ .grid { display:grid; gap:12px; grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));
+         align-items:start }
+ .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px }
+ .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap } .gap { margin-top:10px }
+ .badge { font-size:12px; padding:2px 8px; border-radius:999px; border:1px solid var(--line) }
+ .on { color:var(--ok) } .warn { color:var(--warn) } .err { color:var(--err) }
+ .title { font-weight:600; margin:6px 0 2px; overflow-wrap:anywhere }
+ .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:8px 0 4px }
+ .bar i { display:block; height:100%; background:var(--accent) }
+ code { background:var(--line); padding:2px 6px; border-radius:4px; font-size:13px; overflow-wrap:anywhere }
+ button, select { font:inherit; font-size:14px; min-height:34px; padding:4px 11px; border-radius:7px;
+          cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--fg) }
+ button:hover, select:hover { border-color:var(--accent) }
+ button.main { background:var(--accent); border-color:var(--accent); color:var(--bg); font-weight:600 }
+ button.lit { border-color:var(--ok); color:var(--ok) }
+ footer { margin-top:18px; color:var(--dim) }
+ .rec { color:var(--err); font-weight:600 }
+ details { margin-top:10px } summary { cursor:pointer; color:var(--dim) }
+ ol { margin:6px 0 0; padding-left:26px; max-height:260px; overflow:auto }
+ li { overflow-wrap:anywhere; padding:2px 0 } li.now { color:var(--ok); font-weight:600 }
+ li.done { color:var(--dim) } li button { min-height:0; padding:0 7px; margin-left:4px }
+ li a { color:inherit }
+ #player { display:none; margin-bottom:14px } #player.open { display:block }
+ #player video { display:block; width:100%; max-height:72vh; background:#000; border-radius:8px;
+                 margin-top:8px }
+ #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:var(--fg);
+          color:var(--bg); padding:8px 16px; border-radius:8px; opacity:0; transition:opacity .2s;
+          pointer-events:none; max-width:90vw }
+ #toast.show { opacity:1 }
+</style></head><body>
+<header><h1>StreamHub</h1><span class="dim" id="sub">__HOST__</span></header>
+<section class="card" id="player"><div class="row"><b id="ptitle"></b><span class="dim" id="pinfo"></span>
+ <button id="pclose" style="margin-left:auto"></button></div><video id="video" controls playsinline></video></section>
+<div class="grid" id="grid"></div>
+<noscript><p>JavaScript is off — use <a href="/playlist.m3u">/playlist.m3u</a> or
+<a href="/status">/status</a>.</p></noscript>
+<footer>
+ <p><a href="/playlist.m3u">/playlist.m3u</a> · <a href="/status">/status</a>__METRICS__</p>
+ <p class="dim">mpv: <code>__MPV__</code></p>
+</footer>
+<div id="toast" role="status"></div>
+<script src="/player.js" defer></script>
+<script>
+const TOKEN = __TOKEN__;
+const T = __STRINGS__;
+const QUALITIES = __QUALITIES__, MODES = __MODES__, SUBTITLES = __SUBTITLES__;
+const CLS = {streaming:"on",paused:"warn",noclients:"dim",waiting:"dim",idle:"warn",resolving:"warn",
+             retry:"warn",finished:"dim",error:"err",stopped:"dim"};
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const opened = new Set();
+let playing = null, watched = 0, last = {};
+
+function fmt(s) {
+  if (s == null) return "";
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = String(s%60).padStart(2,"0");
+  return h ? `${h}:${String(m).padStart(2,"0")}:${x}` : `${m}:${x}`;
+}
+function toast(text) {
+  const t = $("toast"); t.textContent = text; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 2600);
+}
+async function api(path, body, method = "POST") {
+  try {
+    const r = await fetch("/api/streams" + path, {method, body: body ? JSON.stringify(body) : undefined,
+      headers: {"Content-Type": "application/json", "X-StreamHub-Token": TOKEN}});
+    const d = await r.json();
+    if (!r.ok) toast(d.error || r.status);
+  } catch (e) { toast(T.lost); }
+  setTimeout(refresh, 250);
+}
+function addUrl(id) {
+  const text = prompt(T.ask_link);
+  if (text && text.trim()) api(id ? `/${id}/add` : "", {urls: text.trim().split(/\s+/)});
+}
+function removeStream(id) { if (confirm(T.sure)) api("/" + id, null, "DELETE"); }
+async function copy(text) {
+  // navigator.clipboard exists only on https and localhost, never on a plain LAN address
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {
+    const box = document.createElement("textarea");
+    box.value = text; box.style.position = "fixed"; box.style.opacity = "0";
+    document.body.append(box); box.select();
+    const ok = document.execCommand("copy"); box.remove();
+    if (!ok) { prompt(T.copy, text); return; }
+  }
+  toast(T.copied);
+}
+
+function closePlayer() {
+  if (playing) { playing.destroy(); playing = null; }
+  watched = 0; $("player").classList.remove("open");
+}
+function watch(id) {
+  if (!window.mpegts || !mpegts.isSupported()) { toast(T.no_player); return; }
+  closePlayer();
+  const video = $("video"), s = last[id];
+  watched = id;
+  $("player").classList.add("open");
+  $("ptitle").textContent = `#${id} ${s ? s.title || s.name : ""}`; $("pinfo").textContent = T.loading;
+  playing = mpegts.createPlayer(
+    {type: "mpegts", isLive: true, url: location.origin + "/" + id, hasVideo: !(s && s.mode === "audio")},
+    {enableStashBuffer: true, lazyLoad: false, autoCleanupSourceBuffer: true});
+  playing.on(mpegts.Events.ERROR, (kind, detail) => { $("pinfo").textContent = `${T.failed}: ${detail}`; });
+  playing.on(mpegts.Events.LOADING_COMPLETE, () => { $("pinfo").textContent = T.ended; });
+  playing.attachMediaElement(video); playing.load();
+  video.onplaying = () => { $("pinfo").textContent = ""; };
+  const started = playing.play(); if (started) started.catch(() => {});
+  $("player").scrollIntoView({behavior: "smooth"});
+}
+
+function options(list, value, label) {
+  return list.map(v => `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(label(v))}</option>`).join("");
+}
+function controls(s) {
+  if (!TOKEN) return "";
+  const live = ["stopped", "finished", "error"].includes(s.state);
+  const seek = s.live ? "" : `<button onclick="api('/${s.id}/seek',{delta:-60})">−60</button>
+     <button onclick="api('/${s.id}/seek',{delta:60})">+60</button>`;
+  const subs = SUBTITLES.includes(s.subtitles) || !s.subtitles ? SUBTITLES : [...SUBTITLES, s.subtitles];
+  return `<div class="row gap">
+     <button onclick="api('/${s.id}/${live ? "start" : "stop"}')">${live ? T.start : T.stop}</button>
+     <button onclick="api('/${s.id}/prev')" aria-label="${esc(T.prev)}">⏮</button>${seek}
+     <button onclick="api('/${s.id}/skip')" aria-label="${esc(T.next)}">⏭</button>
+     <button class="${s.recording ? "rec" : ""}" onclick="api('/${s.id}/record')">● ${s.recording ? T.stop_rec : T.record}</button>
+     <button class="${s.repeat ? "lit" : ""}" onclick="api('/${s.id}/set',{repeat:${!s.repeat}})">${T.repeat}</button></div>
+   <div class="row gap">
+     <select aria-label="${esc(T.quality)}" onchange="api('/${s.id}/set',{quality:this.value});this.blur()">${options(QUALITIES, s.quality, v => v)}</select>
+     <select aria-label="${esc(T.mode)}" onchange="api('/${s.id}/set',{mode:this.value});this.blur()">${options(Object.keys(MODES), s.mode, v => MODES[v])}</select>
+     <select aria-label="${esc(T.subtitles)}" onchange="api('/${s.id}/set',{subtitles:this.value});this.blur()">${options(["", ...subs], s.subtitles, v => v ? T.subtitles + ": " + v : T.no_subtitles)}</select>
+     <button onclick="addUrl(${s.id})">${T.add_link}</button>
+     <button onclick="removeStream(${s.id})" aria-label="${esc(T.del)}">🗑</button></div>`;
+}
+function queue(s) {
+  if (s.queue.length < 2) return "";
+  const rows = s.queue.map((q, i) => {
+    const cls = i === s.current ? "now" : (q.done ? "done" : "");
+    const mark = q.error ? ` <span class="err">✖ ${esc(q.error)}</span>` : "";
+    const name = TOKEN ? `<a href="#" onclick="api('/${s.id}/jump',{index:${i}});return false">${esc(q.title)}</a>` : esc(q.title);
+    const drop = TOKEN && i !== s.current ? `<button aria-label="${esc(T.del)}" onclick="api('/${s.id}/remove',{index:${i}})">×</button>` : "";
+    return `<li class="${cls}">${name}${mark}${drop}</li>`;
+  }).join("");
+  return `<details data-id="${s.id}"${opened.has(s.id) ? " open" : ""}>
+    <summary>${T.queue}: ${Math.min(s.current + 1, s.queue.length)} / ${s.queue.length}</summary>
+    ${TOKEN ? `<button class="gap" onclick="api('/${s.id}/shuffle')">${T.shuffle}</button>` : ""}<ol>${rows}</ol></details>`;
+}
+function card(s) {
+  const pos = s.live ? T.live + " " + fmt(s.pos) : (s.duration ? fmt(s.pos) + " / " + fmt(s.duration) : fmt(s.pos));
+  const pct = (s.duration && s.pos) ? Math.min(100, 100 * s.pos / s.duration) : 0;
+  return `<div class="card">
+    <div class="row"><b>#${s.id}</b><span class="badge ${CLS[s.state] || "dim"}">${esc(T["state_" + s.state] || s.state)}</span>
+      <span class="dim">${esc(s.quality)} · ${esc(MODES[s.mode] || s.mode)} · ${T.players}: ${s.clients.length}</span>
+      ${s.recording ? `<span class="rec">● REC ${(s.record_bytes / 1048576).toFixed(1)} MB</span>` : ""}</div>
+    <div class="title">${esc(s.title || s.name)}</div>
+    ${s.duration ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ""}
+    <div class="dim">${pos}${s.error ? ` <span class="err">${esc(s.error)}</span>` : ""}</div>
+    <div class="row gap"><button class="main" onclick="watch(${s.id})">▶ ${T.watch}</button>
+      <button onclick="copy('${location.origin}/${s.id}')">${T.copy}</button>
+      <a href="/${s.id}.m3u">m3u</a></div>
+    ${controls(s)}${queue(s)}</div>`;
+}
+async function refresh() {
+  try {
+    const d = await (await fetch("/status", {cache: "no-store"})).json();
+    last = d.streams;
+    const list = Object.values(d.streams).sort((a, b) => a.id - b.id);
+    $("sub").textContent = `${location.origin} · ${T.streams}: ${list.length} · v${d.version}`;
+    if (watched && last[watched]) $("ptitle").textContent = `#${watched} ${last[watched].title || last[watched].name}`;
+    const focus = document.activeElement;
+    if (focus && focus.tagName === "SELECT") return;  // do not close a menu somebody is choosing from
+    const scrolls = {};
+    document.querySelectorAll("details[data-id]").forEach(e => { scrolls[e.dataset.id] = e.querySelector("ol").scrollTop; });
+    $("grid").innerHTML = (list.length ? list.map(card).join("") : `<p class="dim">${T.empty}</p>`)
+      + (TOKEN ? `<div class="card"><button onclick="addUrl()">${T.new_stream}</button></div>` : "");
+    document.querySelectorAll("details[data-id]").forEach(e => {
+      e.querySelector("ol").scrollTop = scrolls[e.dataset.id] || 0;
+      e.addEventListener("toggle", () => e.open ? opened.add(+e.dataset.id) : opened.delete(+e.dataset.id));
+    });
+  } catch (e) { $("sub").textContent = T.lost; }
+}
+$("pclose").textContent = T.close; $("pclose").onclick = closePlayer;
+refresh(); setInterval(refresh, 3000);
+</script></body></html>

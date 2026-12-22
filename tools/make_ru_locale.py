@@ -27,6 +27,7 @@ HELP_RU = """[b]Клавиши[/b]
   [b]r[/b]  перезапустить текущий элемент (получить свежие ссылки)
   [b]>[/b]  следующий            [b]<[/b]  предыдущий      [b][[/b] / []][/b]  перемотка ∓60 с
   [b]R[/b]  запись на диск (продолжается, даже когда никто не смотрит)
+  [b]t[/b]  субтитры прямо в картинке               [b]w[/b]  повтор очереди
   [b]v[/b]  качество 240p…1080p30 [b]m[/b]  режим copy / x264 / x264+ / только звук
   [b]e[/b]  переименовать поток  [b]d[/b]  удалить поток
   [b]k[/b]  отключить выбранный хост  [b]Shift+K[/b]  отключить все хосты потока
@@ -40,6 +41,8 @@ HELP_RU = """[b]Клавиши[/b]
   • Все потоки живут на одном порту (по умолчанию 8888). Если он занят — берётся следующий.
     [b]http://IP:8888/1[/b] — поток №1, [b]/2[/b] — поток №2 и так далее.
   • [b]http://IP:8888/[/b] — страница со всеми потоками (работает и с телефона, обновляется сама).
+    Кнопка [b]Смотреть здесь[/b] играет поток прямо в браузере. Если задан [b]api_token[/b], страница
+    становится пультом: очередь, перемотка, качество, субтитры, запись.
   • [b]http://IP:8888/playlist.m3u[/b] — все потоки, [b]/1.m3u[/b] — один
     (двойной клик по такому файлу открывает его в VLC / MPC-HC).
   • [b]http://IP:8888/status[/b] и [b]/1/status[/b] — JSON. [b]/metrics[/b] — Prometheus.
@@ -52,6 +55,14 @@ HELP_RU = """[b]Клавиши[/b]
   [b]x264+[/b]  — то же, но кадр фиксированного размера: окно плеера не слетает между видео.
   [b]звук[/b]   — только аудио: радио, подкасты, музыкальные эфиры.
 
+[b]Субтитры[/b]
+  [b]t[/b] переключает языки: субтитры YouTube (при необходимости с автопереводом), файл .srt / .ass
+  рядом с фильмом или дорожка внутри .mkv. Текст становится частью картинки, поэтому его покажет
+  любой плеер; цена — перекодирование. Языки: [b]subtitle_languages[/b], например ru,en.
+
+[b]Локальные файлы[/b]
+  Вместо ссылки можно вставить путь. Папка превращается в очередь из всех видео и музыки в ней.
+
 [b]Запись[/b]
   [b]R[/b] пишет тот же готовый поток в файл, пока его смотрят (один ffmpeg, два выхода).
   Запись удерживает поток живым даже без зрителей — можно включить и уйти. Файлы кладутся
@@ -63,8 +74,8 @@ HELP_RU = """[b]Клавиши[/b]
   [b]1.[/b] Свежий yt-dlp. Пакеты дистрибутивов отстают на недели, а YouTube меняется постоянно.
      [b]u[/b] → [b]«Своя копия»[/b]: StreamHub поставит свежий yt-dlp себе в venv (без sudo)
      и дальше будет брать его. Автообновление — [b]ytdlp_auto_update[/b].
-  [b]2.[/b] JS-рантайм: [b]sudo apt install nodejs[/b] (или deno). Без него будут и бот-проверка,
-     и «Requested format is not available».
+  [b]2.[/b] JS-рантайм. [b]Своя копия[/b] ставит его сама. Подойдёт и свой: node 22 и новее или
+     deno 2.3 и новее. Без него бывает "Requested format is not available".
   [b]3.[/b] Меньше запросов. Ссылки берутся только когда плеер реально подключился, между
      вызовами выдерживается пауза ([b]ytdlp_min_interval[/b]), после отказа — выдержка
      ([b]botcheck_cooldown[/b]). Обходные наборы ([b]ytdlp_retry_args[/b]) перебираются сами,
@@ -95,6 +106,19 @@ HELP_RU = """[b]Клавиши[/b]
 Esc / Enter — закрыть справку"""
 
 STRINGS = {
+    "Subtitles: {value} — applies on the next start (r for now)":
+        "Субтитры: {value} — со следующего запуска (r — сейчас)",
+    "off": "выкл",
+    "The queue will start over when it ends": "Очередь начнётся заново, когда закончится",
+    "Repeat is off": "Повтор выключен",
+    "queue repeats ([b]w[/b])": "очередь повторяется ([b]w[/b])",
+    "subtitles: {code} ([b]t[/b])": "субтитры: {code} ([b]t[/b])",
+    " … {n} before": " … выше ещё {n}",
+    "Shuffle (h)": "Перемешать (h)",
+    "  [red]— YouTube needs one: press o, 'Own copy' brings it[/red]":
+        "  [red]— нужна для YouTube: нажми o, «Своя копия» поставит её[/red]",
+    "  [red]— too old for yt-dlp: press o, 'Own copy' brings a newer one[/red]":
+        "  [red]— слишком старая для yt-dlp: нажми o, «Своя копия» поставит новую[/red]",
     # ── main window ──
     "Streams": "Потоки",
     "Players on the selected stream": "Хосты выбранного потока",
@@ -241,8 +265,8 @@ STRINGS = {
     "Renamed: {title}": "Переименовано: {title}",
     "New title": "Новое название",
     "[b]Queue of stream #{id} — {name}[/b]": "[b]Очередь потока #{id} — {name}[/b]",
-    "Enter — play · d — remove · w / s — move · b — to favourites":
-        "Enter — играть · d — удалить · w / s — переместить · b — в избранное",
+    "Enter — play · d — remove · w / s — move · h — shuffle · b — to favourites":
+        "Enter — играть · d — убрать · w / s — двигать · h — перемешать · b — в избранное",
     "Length": "Длина", "played": "сыграно", "current": "текущий", "queued": "в очереди",
     "▶ Play (Enter)": "▶ Играть (Enter)", "Remove (d)": "Удалить (d)",
     "Up (w)": "Выше (w)", "Down (s)": "Ниже (s)",
@@ -264,8 +288,6 @@ STRINGS = {
     "            from: {kind} · {path}": "            откуда: {kind} · {path}",
     "  [red]({days} days old — update it)[/red]":
         "  [red]({days} дн. — пора обновить)[/red]",
-    "  [red]— without it YouTube often refuses: sudo apt install nodejs[/red]":
-        "  [red]— без него YouTube часто отказывает: sudo apt install nodejs[/red]",
     "[b]Cookies[/b]     {state}": "[b]Куки[/b]        {state}",
     "browser {name}": "браузер {name}", "file {path}": "файл {path}",
     "[yellow]not configured[/yellow] — the main cure for the bot check (settings, key o)":
@@ -361,6 +383,8 @@ RU_SETTINGS = {
     "Video bitrate ceiling, kbit/s": "Потолок битрейта видео, кбит/с",
     "Audio bitrate, kbit/s": "Битрейт звука, кбит/с",
     "Interface language (auto/en/ru…)": "Язык интерфейса (auto/en/ru…)",
+    "Subtitle languages (ru,en; empty = automatic)": "Языки субтитров (ru,en; пусто — авто)",
+    "Subtitle size": "Размер субтитров",
     "yt-dlp command": "Команда yt-dlp",
     "ffmpeg command": "Команда ffmpeg",
     "ffprobe command": "Команда ffprobe",
@@ -369,6 +393,7 @@ RU_SETTINGS = {
 
 # Short labels for the footer (they come from kb() / Binding descriptions).
 RU_KEYS = {
+    "Subtitles": "Субтитры", "Repeat": "Повтор", "Shuffle": "Перемешать", "+Queue": "+Очередь",
     "New": "Новый", "Clipboard": "Из буфера", "★Saved": "★Избранное", "+Save": "+В избр.",
     "+Links": "+Ссылки", "Start/stop": "Старт/стоп", "All on/off": "Все вкл/выкл",
     "Restart": "Рестарт", "Next": "След.", "Prev": "Пред.", "−60s": "−60с", "+60s": "+60с",
@@ -387,10 +412,33 @@ RU_KEYS = {
 }
 
 
+# The web page.
+RU_WEB = {
+    "playing": "играет", "paused": "на паузе", "no players": "нет плееров",
+    "waiting for a player": "ждёт плеер", "paused, nobody watching": "пауза, никто не смотрит",
+    "getting links": "получаю ссылки", "retrying": "повтор", "finished": "закончен",
+    "error": "ошибка", "stopped": "остановлен", "Watch here": "Смотреть здесь",
+    "Copy link": "Скопировать ссылку", "Link copied": "Ссылка скопирована", "Start": "Старт",
+    "Stop": "Стоп", "Previous": "Предыдущее", "Next in queue": "Следующее",
+    "Stop recording": "Остановить запись", "No subtitles": "Без субтитров",
+    "+ Add link": "+ Ссылка", "+ New stream from a link": "+ Новый поток по ссылке",
+    "Players": "плееров", "live": "эфир",
+    "Link to play (YouTube, Twitch, direct URL…)": "Ссылка (YouTube, Twitch, прямая…)",
+    "Delete this stream together with its queue?": "Удалить поток вместе с очередью?",
+    "No streams yet — create one in the StreamHub window (key n or p).":
+        "Потоков пока нет — создай в окне StreamHub (клавиша n или p).",
+    "Connection lost": "Нет связи", "loading…": "загрузка…",
+    "the stream has ended": "поток закончился", "Playback failed": "Не удалось воспроизвести",
+    "This browser cannot play the stream. Open the link in VLC instead.":
+        "Этот браузер не умеет играть такой поток. Открой ссылку в VLC.",
+}
+
+
 def main() -> None:
     catalogue = dict(STRINGS)
     catalogue.update(RU_SETTINGS)
     catalogue.update(RU_KEYS)
+    catalogue.update(RU_WEB)
     for english, russian in RU_STATES.items():
         catalogue[english] = russian
     for key, english in MODE_HINT.items():

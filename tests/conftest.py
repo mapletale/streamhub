@@ -14,6 +14,7 @@ _SANDBOX = tempfile.mkdtemp(prefix="streamhub-tests-")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_SANDBOX, "config")
 os.environ["XDG_STATE_HOME"] = os.path.join(_SANDBOX, "state")
 os.environ["XDG_DATA_HOME"] = os.path.join(_SANDBOX, "data")
+os.environ["XDG_CACHE_HOME"] = os.path.join(_SANDBOX, "cache")
 os.environ.setdefault("STREAMHUB_LANG", "en")
 
 import pytest  # noqa: E402
@@ -47,6 +48,7 @@ def cfg(free_port) -> dict:
 def clean_state():
     """Each test starts with an empty streams.json: otherwise one test restores another's hub."""
     from streamhub.util import STATE_FILE
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.unlink(missing_ok=True)
     yield
     STATE_FILE.unlink(missing_ok=True)
