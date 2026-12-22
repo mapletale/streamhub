@@ -144,7 +144,7 @@ async def web_shot() -> None:
             browser = await playwright.chromium.launch(
                 executable_path=os.environ.get("CHROME_PATH", "/usr/bin/google-chrome"),
                 args=["--no-sandbox"])
-            page = await browser.new_page(viewport={"width": 1120, "height": 430},
+            page = await browser.new_page(viewport={"width": 1120, "height": 480},
                                           device_scale_factor=2, color_scheme="dark")
             await page.goto(f"http://127.0.0.1:{port}/index.html")
             await page.wait_for_timeout(1200)

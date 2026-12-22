@@ -24,8 +24,9 @@ What is left for you, in order:
    release into `~/.local/share/streamhub/venv` and points `ytdlp` at it — no sudo, nothing
    system-wide. Distribution packages are often weeks behind, which is enough on its own to
    trigger the bot check. Set `ytdlp_auto_update` to keep it fresh.
-2. **A JavaScript runtime.** `sudo apt install nodejs` (or install deno). Without one, yt-dlp
-   cannot solve YouTube's challenges; you also get "Requested format is not available".
+2. **A JavaScript runtime.** *Own copy* installs one (deno) along with yt-dlp. If you prefer your
+   own, it has to be node 22+ or deno 2.3+: yt-dlp ignores older ones, and the node in Ubuntu 24.04
+   is version 18. Without a runtime you get "Requested format is not available".
 3. **Cookies.** Settings (**o**) → `cookies_from_browser = firefox` (or `chromium`), or
    `cookies_file` pointing at a `cookies.txt`. Two things matter: use a **spare account**, and
    export from a **private window that you then close** — YouTube rotates the cookies of a

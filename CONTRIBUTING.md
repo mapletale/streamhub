@@ -32,6 +32,8 @@ CI runs the same three on Python 3.10–3.13.
 | `resolve.py` | everything that talks to yt-dlp, including the bot-check ladder |
 | `ffmpeg.py` | command building, pacing detection, process termination |
 | `stream.py` | one stream: queue, ffmpeg lifecycle, players, back-pressure |
+| `subtitles.py` | finding captions and turning them into one file ffmpeg can draw |
+| `web/` | the web page and the bundled mpegts.js player (Apache 2.0) |
 | `server.py` | the HTTP server: media, playlists, web page, JSON, API, metrics |
 | `hub.py` | owns streams, the server and the state file |
 | `maintenance.py` | component versions and in-app updates |

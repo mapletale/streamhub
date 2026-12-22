@@ -57,3 +57,28 @@ async def test_run_capture_timeout(script):
         assert "timed out" in str(error)
     else:  # pragma: no cover
         raise AssertionError("the timeout did not fire")
+
+
+def test_safe_filename_counts_bytes():
+    """120 Cyrillic letters plus the date used to exceed the 255-byte limit: no recording at all."""
+    assert len((util.safe_filename("Ж" * 300)).encode()) <= 180
+
+
+def test_folder_becomes_a_queue(tmp_path, monkeypatch):
+    for name in ("Episode 10.mkv", "Episode 2.mkv", "cover.jpg", ".hidden.mp4"):
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "Extras").mkdir()
+    (tmp_path / "Extras" / "bonus.mp4").write_bytes(b"x")
+    names = [p.rsplit("/", 1)[-1] for p in util.extract_urls(str(tmp_path))]
+    assert names == ["Episode 2.mkv", "Episode 10.mkv", "bonus.mp4"]
+    monkeypatch.chdir(tmp_path)
+    assert util.extract_urls("Episode 2.mkv") == [str(tmp_path / "Episode 2.mkv")]  # absolute
+
+
+def test_channel_links():
+    assert util.is_playlist_url("https://www.youtube.com/@NASA")
+    assert util.playlist_target("https://www.youtube.com/@NASA") == "https://www.youtube.com/@NASA/videos"
+    assert not util.is_playlist_url("https://www.youtube.com/@NASA/live")
+    assert not util.is_playlist_url("https://shop.example/?wishlist=1")
+    url = "https://www.youtube.com/playlist?list=PL1"
+    assert util.playlist_target(url) == url

@@ -100,11 +100,24 @@ def test_cli_paths(capsys):
     assert "config:" in printed and "log:" in printed
 
 
-def test_missing_tools_detection(cfg):
-    cfg = dict(cfg, ytdlp="definitely-not-installed-xyz", ytdlp_args=["--js-runtimes", "nope-xyz"])
+def test_only_ffmpeg_is_required_to_start(cfg):
+    """yt-dlp and node can be installed from the inside, which needs a running program."""
+    cfg = dict(cfg, ytdlp="no-such-ytdlp", ytdlp_args=["--js-runtimes", "no-such-node"],
+               ffmpeg="no-such-ffmpeg")
     missing = cli.missing_tools(cfg)
-    assert any("definitely-not-installed-xyz" in name for name in missing)
-    assert any("nope-xyz" in name for name in missing)
+    assert "no-such-ffmpeg" in missing
+    assert not any("ytdlp" in name or "node" in name for name in missing)
+
+
+def test_cli_rejects_nonsense(capsys, monkeypatch, cfg):
+    parser = cli.build_parser()
+    for bad in (["--port", "99999"], ["--port", "0"], ["--subtitles", "?!"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad)
+    monkeypatch.setattr(cli, "load_config", lambda: (cfg, []))
+    monkeypatch.setattr(cli, "missing_tools", lambda _cfg: [])
+    assert cli.main(["/no/such/movie.mkv", "--headless"]) == 2
+    assert "/no/such/movie.mkv" in capsys.readouterr().err
 
 
 def test_unknown_preset_is_reported(cfg, monkeypatch, capsys):

@@ -118,3 +118,85 @@ async def test_recording_toggle_from_the_keyboard(app_and_pilot):
     await pilot.press("R")
     await pilot.pause()
     assert stream.recording is False
+
+
+async def test_enter_starts_a_favourite(app_and_pilot):
+    """The table swallowed Enter, so the main button of both dialogs did nothing."""
+    app, pilot = app_and_pilot
+    config_module.save_favourites([{"title": "One [/b] two", "url": "/tmp/none.mp4"}])
+    await pilot.press("f")
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+    assert len(app.screen_stack) == 1 and len(app.hub.streams) == 1
+
+
+async def test_enter_jumps_in_the_queue(app_and_pilot):
+    app, pilot = app_and_pilot
+    stream = app.hub.new_stream(["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"], "480p", "auto", "Demo")
+    app.refresh_ui()
+    await pilot.pause()
+    await pilot.press("i")
+    await pilot.pause()
+    await pilot.press("down")
+    await pilot.press("enter")
+    await pilot.pause()
+    assert len(app.screen_stack) == 1 and stream.current == 1
+
+
+async def test_empty_dialog_does_not_create_a_stream(app_and_pilot):
+    """An untouched favourites list used to come back as a link called "Select.NULL"."""
+    app, pilot = app_and_pilot
+    await pilot.press("n")
+    await pilot.pause()
+    app.screen.query_one("#urls").text = ""
+    await pilot.press("ctrl+s")
+    await pilot.pause()
+    assert isinstance(app.screen, UrlDialog) and not app.hub.streams
+
+
+@pytest.mark.parametrize("title", ["[Official Video] Song", "a [/b] b", "[/] x", "50% [@click=x]", "end\\"])
+async def test_brackets_in_titles_are_just_text(app_and_pilot, title):
+    app, pilot = app_and_pilot
+    stream = app.hub.new_stream(["/tmp/none.mp4"], "480p", "auto", title)
+    stream.items[0].title = title
+    app.refresh_ui()
+    await pilot.pause()
+    shown = app.query_one("#detail").render().plain.replace("\u200b", "")
+    assert shown.count(title) >= 2                      # the name and the title
+    for key in ("b", "i", "e", "d", "f", "n"):
+        await pilot.press(key)
+        await pilot.pause()
+        if len(app.screen_stack) > 1:
+            await pilot.press("escape")
+            await pilot.pause()
+    assert len(app.screen_stack) == 1
+
+
+async def test_subtitle_and_repeat_keys(app_and_pilot):
+    app, pilot = app_and_pilot
+    app.cfg["subtitle_languages"] = "ru,en"
+    stream = app.hub.new_stream(["/tmp/none.mp4"], "480p", "auto", "Demo")
+    app.refresh_ui()
+    await pilot.pause()
+    seen = []
+    for _ in range(3):
+        await pilot.press("t")
+        await pilot.pause()
+        seen.append(stream.subtitles)
+    assert seen == ["ru", "en", ""]
+    await pilot.press("w")
+    await pilot.pause()
+    assert stream.repeat is True
+
+
+async def test_command_line_options_reach_the_stream(cfg):
+    app = StreamHubApp(cfg, urls=["/tmp/none.mp4"], mode="audio", record=True, repeat=True,
+                       subtitles="ru")
+    async with app.run_test(size=(140, 44)) as pilot:
+        await pilot.pause()
+        stream = app.hub.streams[1]
+        assert (stream.mode, stream.recording, stream.repeat, stream.subtitles) == (
+            "audio", True, True, "ru")
+        assert app.cfg["default_mode"] == "auto"        # this run only
+        await app.hub.shutdown()

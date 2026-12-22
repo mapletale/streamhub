@@ -10,16 +10,21 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import RESOLVE_TTL, normalise_quality, parse_quality
-from .util import fmt_bytes, run_capture, video_id
+from .util import VENV_DIR, fmt_bytes, playlist_target, run_capture, video_id
 
 
 class BotCheckError(RuntimeError):
     """YouTube answered "confirm you're not a bot". Needs different treatment than a normal error."""
+
+
+class PermanentError(RuntimeError):
+    """Asking again will not help (private, removed, age-restricted): skip the item, do not retry."""
 
 
 @dataclass
@@ -35,6 +40,7 @@ class Resolved:
     fps: float | None
     acodec: str | None = None
     user_agent: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)  # Referer and friends, some sites need them
     pix_fmt: str | None = None
     local: bool = False
     audio_only: bool = False
@@ -46,6 +52,8 @@ class Resolved:
         return self.local or time.time() - self.at < RESOLVE_TTL
 
 
+# Headers yt-dlp says the media server wants; without Referer several sites answer 403.
+_FORWARDED = ("referer", "origin", "cookie", "authorization")
 FALLBACK_SELECTOR = "bv*+ba/b"
 # The oldest video on YouTube; handy as a connectivity canary.
 TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
@@ -111,6 +119,24 @@ def cookie_args(cfg) -> list[str]:
     return []
 
 
+def runtime_args(args: list[str]) -> list[str]:
+    """Drop ``--js-runtimes X`` when X is not installed and help yt-dlp find one that is.
+
+    yt-dlp looks for deno by itself, so without node the default configuration still works there.
+    """
+    out, index = [], 0
+    while index < len(args):
+        if args[index] == "--js-runtimes" and index + 1 < len(args):
+            name, _, path = args[index + 1].partition(":")
+            if path or shutil.which(name):
+                out += args[index:index + 2]
+            index += 2
+            continue
+        out.append(args[index])
+        index += 1
+    return out
+
+
 def base_command(cfg, selector: str | None = None, extra: list[str] | None = None) -> list[str]:
     cmd = [cfg["ytdlp"], "--no-playlist", "--no-warnings", "--no-progress"]
     if selector:
@@ -119,12 +145,17 @@ def base_command(cfg, selector: str | None = None, extra: list[str] | None = Non
         cmd += ["-4"]
     cmd += cookie_args(cfg)
     cmd += list(_sticky if extra is None else extra)
-    cmd += list(cfg.get("ytdlp_args") or [])
+    own = VENV_DIR / "bin" / "deno"  # installed together with our own copy of yt-dlp
+    if own.exists():
+        cmd += ["--js-runtimes", f"deno:{own}"]
+    cmd += runtime_args(list(cfg.get("ytdlp_args") or []))
     return cmd
 
 
 def is_bot_check(text: str) -> bool:
     low = (text or "").lower()
+    if "confirm your age" in low:  # same opening words, but no workaround will ever help
+        return False
     return (("confirm you" in low and "bot" in low) or "sign in to confirm" in low
             or "http error 429" in low or "too many requests" in low)
 
@@ -135,7 +166,7 @@ def explain_error(stderr: str, returncode: int) -> str:
     last = stderr.strip().splitlines()[-1] if stderr.strip() else f"exit code {returncode}"
     if is_bot_check(stderr):
         return "YouTube wants you to confirm you are not a bot (the built-in workarounds did not help)"
-    if "sign in" in low and "age" in low:
+    if "confirm your age" in low or "age-restricted" in low:
         return "age-restricted video: cookies are required (see Components → cookies)"
     if "requested format is not available" in low:
         return "no suitable format (missing JS runtime? try another quality)"
@@ -148,20 +179,85 @@ def explain_error(stderr: str, returncode: int) -> str:
     return last[:200]
 
 
+_PERMANENT = ("private video", "confirm your age", "age-restricted", "has been removed",
+              "video has been deleted", "account associated with this video has been terminated",
+              "members-only", "join this channel to get access", "not available in your country",
+              "not made this video available in your country", "unsupported url")
+
+
+def is_permanent(text: str) -> bool:
+    low = (text or "").lower()
+    if "try again later" in low:
+        return False
+    return any(phrase in low for phrase in _PERMANENT) or "video unavailable" in low
+
+
 async def gate(cfg, respect_cooldown: bool = True, log=None) -> None:
     """Throttle calls to yt-dlp; after a bot check, wait out the cooldown as well."""
     if _gate["lock"] is None:
         _gate["lock"] = asyncio.Lock()
-    async with _gate["lock"]:
-        now = time.monotonic()
-        wait = max(float(cfg.get("ytdlp_min_interval") or 0) - (now - _gate["last"]), 0.0)
-        if respect_cooldown:
-            wait = max(wait, _gate["cooldown"] - now)
-        if wait > 0:
-            if wait > 5 and log:
-                log(f"waiting {int(wait)}s after YouTube refused, to avoid another block")
-            await asyncio.sleep(wait)
-        _gate["last"] = time.monotonic()
+    announced = False
+    while True:
+        # Sleep outside the lock: whoever sits out the cooldown must not block the workarounds
+        # that could end it.
+        async with _gate["lock"]:
+            now = time.monotonic()
+            wait = max(float(cfg.get("ytdlp_min_interval") or 0) - (now - _gate["last"]), 0.0)
+            if respect_cooldown:
+                wait = max(wait, _gate["cooldown"] - now)
+            if wait <= 0:
+                _gate["last"] = now
+                return
+        if wait > 5 and log and not announced:
+            announced = True
+            log(f"waiting {int(wait)}s after YouTube refused, to avoid another block")
+        await asyncio.sleep(min(wait, 1.0) if respect_cooldown else wait)
+
+
+def frame_rate(video: dict | None) -> float | None:
+    try:
+        num, den = str((video or {}).get("avg_frame_rate", "0/1")).split("/")
+        return float(num) / float(den) if float(den) else None
+    except ValueError:
+        return None
+
+
+async def identify(result: Resolved, cfg) -> None:
+    """Ask ffprobe what is behind a direct link: yt-dlp does not look inside such files.
+
+    Without this a plain .mp4 was re-encoded for nothing and reported as silent.
+    """
+    cmd = [cfg["ffprobe"], "-v", "error", "-print_format", "json", "-show_streams", "-show_format"]
+    if result.user_agent:
+        cmd += ["-user_agent", result.user_agent]
+    if result.headers:
+        cmd += ["-headers", header_lines(result.headers)]
+    try:
+        rc, out, _ = await run_capture([*cmd, result.video_url], 20)
+        info = json.loads(out) if rc == 0 else {}
+    except (RuntimeError, ValueError):
+        return
+    streams = info.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not video and not audio:
+        return
+    result.acodec = audio.get("codec_name") if audio else "none"
+    if video:
+        result.vcodec, result.height = video.get("codec_name") or "?", video.get("height")
+        result.fps, result.pix_fmt = frame_rate(video), video.get("pix_fmt")
+    else:
+        result.vcodec, result.audio_only = "none", True
+    try:
+        result.duration = result.duration or float(info["format"]["duration"])
+    except (KeyError, TypeError, ValueError):
+        pass
+
+
+def header_lines(headers: dict[str, str]) -> str:
+    """Headers in the form ffmpeg wants; line breaks inside a value would smuggle in another one."""
+    return "".join(f"{k}: " + re.sub(r"[\r\n]", "", v) + "\r\n" for k, v in headers.items())
 
 
 async def resolve_local(path: Path, cfg) -> Resolved:
@@ -171,17 +267,12 @@ async def resolve_local(path: Path, cfg) -> Resolved:
     if rc:
         raise RuntimeError("ffprobe: " + err.strip()[-200:])
     info = json.loads(out)
-    video = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
+    video = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")), None)  # cover art
     audio = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
     if not video and not audio:
         raise RuntimeError("the file has neither video nor audio")
-    fps = None
-    if video:
-        try:
-            num, den = str(video.get("avg_frame_rate", "0/1")).split("/")
-            fps = float(num) / float(den) if float(den) else None
-        except (ValueError, ZeroDivisionError):
-            pass
+    fps = frame_rate(video)
     duration = info.get("format", {}).get("duration")
     try:
         size = fmt_bytes(path.stat().st_size)
@@ -202,7 +293,7 @@ async def resolve(url: str, quality, cfg, audio_only: bool = False, log=None) ->
         path = Path(url).expanduser()
         if path.exists():
             return await resolve_local(path, cfg)
-        raise RuntimeError(f"file not found: {url}")
+        raise PermanentError(f"file not found: {url}")
 
     quality = normalise_quality(quality)
     key = (url, "audio" if audio_only else quality)
@@ -216,7 +307,8 @@ async def resolve(url: str, quality, cfg, audio_only: bool = False, log=None) ->
 
         async def call(sel, extra=None, cooldown=True):
             await gate(cfg, respect_cooldown=cooldown, log=log)
-            return await run_capture(base_command(cfg, sel, extra) + ["--skip-download", "-J", url], 120)
+            return await run_capture(base_command(cfg, sel, extra) + ["--skip-download", "-I", "1", "-J", url],
+                                     120)
 
         rc, out, err = await call(selector)
 
@@ -250,14 +342,17 @@ async def resolve(url: str, quality, cfg, audio_only: bool = False, log=None) ->
 
         if rc != 0:
             message = "yt-dlp: " + explain_error(err, rc)
-            raise BotCheckError(message) if is_bot_check(err) else RuntimeError(message)
+            if is_bot_check(err):
+                raise BotCheckError(message)
+            raise PermanentError(message) if is_permanent(err) else RuntimeError(message)
 
         try:
             info = json.loads(out)
         except ValueError:
             raise RuntimeError("yt-dlp returned something that is not JSON (update it: key u)") from None
-        if info.get("entries"):
-            info = next((e for e in info["entries"] if e), info)
+        for _ in range(3):  # a channel is a playlist of playlists
+            if info.get("entries"):
+                info = next((e for e in info["entries"] if e), info)
 
         formats = info.get("requested_formats") or []
         if formats:
@@ -304,18 +399,24 @@ async def resolve(url: str, quality, cfg, audio_only: bool = False, log=None) ->
             height=None if audio_only else video.get("height"),
             fps=None if audio_only else video.get("fps"),
             user_agent=headers.get("User-Agent"),
+            headers={k: str(v) for k, v in headers.items() if k.lower() in _FORWARDED},
             pix_fmt=None if audio_only else video.get("pix_fmt"),
             acodec=acodec, audio_only=audio_only, debug=debug,
         )
+        if not formats and not audio_only and video.get("vcodec") is None and not result.live:
+            await identify(result, cfg)
         _cache[key] = result
         _prune()
         return result
 
 
+_GONE = ("[Private video]", "[Deleted video]", "[Unavailable video]")
+
+
 async def probe_playlist(url: str, cfg, limit: int) -> list[tuple[str, str]]:
     """Expand a playlist or channel tab into ``(url, title)`` pairs without resolving formats."""
     cmd = [cfg["ytdlp"], "--flat-playlist", "--no-warnings", "--no-progress", "--ignore-errors",
-           "--playlist-end", str(int(limit)), "-J", url]
+           "--playlist-end", str(int(limit)), "-J", playlist_target(url)]
     if cfg.get("force_ipv4", True):
         cmd += ["-4"]
     cmd += cookie_args(cfg)
@@ -332,7 +433,7 @@ async def probe_playlist(url: str, cfg, limit: int) -> list[tuple[str, str]]:
     entries = info.get("entries") or []
     result: list[tuple[str, str]] = []
     for entry in entries[:int(limit)]:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("title") in _GONE:
             continue
         link = entry.get("url") or entry.get("webpage_url")
         if (not link or not str(link).startswith("http")) and entry.get("id"):

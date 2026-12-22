@@ -62,3 +62,35 @@ def test_favourites_roundtrip():
     assert favourites[0]["title"] == "A again"
     assert config.add_favourites([("https://example.com/b", "")]) == 1
     assert len(config.load_favourites()) == 2
+
+
+def test_infinity_and_nan_do_not_crash():
+    """Python's JSON reader accepts both, int() does not."""
+    cfg, notes = config.validate({"idle_timeout": float("inf"), "default_quality": float("nan")})
+    assert cfg["idle_timeout"] == config.DEFAULTS["idle_timeout"]
+    assert cfg["default_quality"] == "720p60" and notes
+
+
+def test_unknown_x264_preset_is_replaced():
+    cfg, notes = config.validate({"x264_preset": "warp-speed"})
+    assert cfg["x264_preset"] == "veryfast" and any("x264_preset" in note for note in notes)
+
+
+def test_hold_threshold_fits_into_the_player_queue():
+    cfg, _ = config.validate({"client_queue_mb": 1, "pause_queue_kb": 4096})
+    assert cfg["pause_queue_kb"] < 1024
+
+
+def test_a_typo_does_not_destroy_the_files():
+    from streamhub.util import CONFIG_DIR, CONFIG_FILE, FAVOURITES_FILE
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text('{"api_token": "secret",}')      # a trailing comma
+    _, notes = config.load()
+    assert "secret" in CONFIG_FILE.with_name("config.json.broken").read_text()
+    assert any("config.json.broken" in note for note in notes)
+
+    FAVOURITES_FILE.write_text('[{"url": "https://y/1"},]')
+    config.add_favourites([("https://y/2", "Two")])
+    assert "https://y/1" in FAVOURITES_FILE.with_name("favorites.json.broken").read_text()
+    for path in (CONFIG_FILE, FAVOURITES_FILE):
+        path.unlink()

@@ -7,7 +7,6 @@ import traceback
 from collections import deque
 from datetime import datetime
 
-from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
@@ -23,6 +22,7 @@ from ..i18n import t
 from ..resolve import is_bot_check
 from ..server import mpv_command
 from ..stream import Client, Stream
+from ..subtitles import choices as subtitle_choices
 from ..util import (
     CONFIG_FILE,
     LOG_FILE,
@@ -45,6 +45,7 @@ from .dialogs import (
     SettingsDialog,
     TextPrompt,
     UrlDialog,
+    escape,
     kb,
 )
 
@@ -127,6 +128,8 @@ class StreamHubApp(App):
         *kb("d", "delete", "Delete", show=False),
         *kb("v", "quality", "Quality"),
         *kb("m", "mode", "Mode"),
+        *kb("t", "subtitles", "Subtitles", show=False),
+        *kb("w", "repeat", "Repeat", show=False),
         *kb("k", "kick", "Kick", show=False),
         *kb("K", "kick_all", "Kick all", show=False),
         *kb("c", "copy_mpv", "Copy mpv", show=False),
@@ -148,14 +151,16 @@ class StreamHubApp(App):
                       ("sent", "Sent", 9), ("rate", "Rate", 9), ("queue", "Queue", 8),
                       ("drop", "Dropped", 7)]
 
-    def __init__(self, cfg: dict, notes: list[str] | None = None, urls=None, quality=None):
+    def __init__(self, cfg: dict, notes: list[str] | None = None, urls=None, quality=None,
+                 mode=None, record: bool = False, repeat: bool = False, subtitles: str = ""):
         super().__init__()
         self.cfg = cfg
         self._config_notes = notes or []
         self.cli_urls = urls or []
         self.cli_quality = quality
+        self.cli_mode = mode
+        self.cli_options = {"record": record, "repeat": repeat, "subtitles": subtitles}
         self.hub: Hub | None = None
-        self._last_tick = time.monotonic()
         self.log_lines: deque[str] = deque(maxlen=400)
         load_favourites()  # creates favorites.json on first run
 
@@ -205,7 +210,8 @@ class StreamHubApp(App):
         if self.cli_urls:
             await self._create({"urls": self.cli_urls,
                                 "quality": self.cli_quality or self.cfg["default_quality"],
-                                "mode": self.cfg["default_mode"]})
+                                "mode": self.cli_mode or self.cfg["default_mode"],
+                                **self.cli_options})
 
     def _install_loop_handler(self) -> None:
         """Unhandled exceptions in background tasks belong in the journal, not in the void."""
@@ -223,14 +229,19 @@ class StreamHubApp(App):
         except RuntimeError:
             pass
 
+    def notify(self, message: str, **kwargs) -> None:
+        """Messages carry video titles and links, so "[Official Video]" is text, not markup."""
+        kwargs["markup"] = False
+        super().notify(message, **kwargs)
+
     # ───────────────────────────── journal ─────────────────────────────
     def log_line(self, message: str, level: str = "info") -> None:
         colour = {"error": "red", "warn": "yellow"}.get(level, "white")
         stamp = datetime.now().strftime("%H:%M:%S")
         self.log_lines.append(f"{stamp} [{level}] {message}")
         try:
-            self.query_one("#log", RichLog).write(
-                Text.from_markup(f"[dim]{stamp}[/dim] [{colour}]{escape(str(message))}[/{colour}]"))
+            self.screen_stack[0].query_one("#log", RichLog).write(
+                Text.assemble((stamp, "dim"), " ", (str(message), colour)))
         except Exception:  # noqa: BLE001
             pass
         file_log(f"{datetime.now().isoformat(timespec='seconds')} {level} {message}")
@@ -276,6 +287,10 @@ class StreamHubApp(App):
         stream = self.hub.new_stream(
             request["urls"], request.get("quality") or self.cfg["default_quality"],
             request.get("mode") or self.cfg["default_mode"], request.get("name"))
+        stream.repeat = bool(request.get("repeat"))
+        stream.subtitles = request.get("subtitles") or ""
+        if request.get("record"):
+            await stream.set_recording(True)
         await stream.start()
         self.refresh_ui()
         table = self.query_one("#streams", DataTable)
@@ -334,12 +349,7 @@ class StreamHubApp(App):
     async def _on_add(self, stream: Stream, result) -> None:
         if not result:
             return
-        was_finished = stream.state == "finished"
-        if was_finished:
-            await stream._cancel_runner()
-        self.hub.add_urls(stream, result["urls"])
-        if was_finished:
-            await stream.start(reset_finished=False)
+        await self.hub.enqueue(stream, result["urls"])
         self.notify(t("Added to the queue: {count}", count=len(result["urls"])))
 
     # ───────────────────────────── stream control ─────────────────────────────
@@ -443,7 +453,9 @@ class StreamHubApp(App):
             self.hub.save(force=True)
             self.refresh_ui()
         if result.get("respawn"):
-            if stream.items:
+            if "jump" in result:
+                await stream.jump(result["jump"])
+            elif stream.items:
                 await stream.respawn()
             else:
                 await stream.stop()
@@ -453,7 +465,7 @@ class StreamHubApp(App):
         if stream:
             self.push_screen(
                 Confirm(t("Delete '{name}' ({path}) together with its queue?",
-                          name=stream.name, path=stream.path)),
+                          name=escape(stream.name), path=stream.path)),
                 lambda ok: self._on_delete(stream, ok))
 
     async def _on_delete(self, stream: Stream, ok) -> None:
@@ -482,6 +494,27 @@ class StreamHubApp(App):
             self._cycle(stream, "mode", MODES)
             self.notify(t("Mode '{value}' — applies on the next start (r for now)",
                           value=MODE_LABEL[stream.mode]))
+
+    async def action_subtitles(self) -> None:
+        stream = self._require()
+        if not stream:
+            return
+        options = ["", *subtitle_choices(self.cfg)]
+        index = options.index(stream.subtitles) + 1 if stream.subtitles in options else 0
+        stream.subtitles = options[index % len(options)]
+        self.hub.save(force=True)
+        self.refresh_ui()
+        self.notify(t("Subtitles: {value} — applies on the next start (r for now)",
+                      value=stream.subtitles or t("off")))
+
+    def action_repeat(self) -> None:
+        stream = self._require()
+        if stream:
+            stream.repeat = not stream.repeat
+            self.hub.save(force=True)
+            self.refresh_ui()
+            self.notify(t("The queue will start over when it ends") if stream.repeat
+                        else t("Repeat is off"))
 
     def action_kick(self) -> None:
         stream = self.selected()
@@ -672,13 +705,7 @@ class StreamHubApp(App):
         if not self.hub:
             return
         if tick:  # rates are sampled on the timer; cursor movement would skew them
-            now = time.monotonic()
-            delta = max(0.2, now - self._last_tick)
-            self._last_tick = now
-            for stream in self.hub.streams.values():
-                for client in stream.clients.values():
-                    client.rate = (client.sent - client.last_sent) / delta
-                    client.last_sent = client.sent
+            self.hub.sample_rates()
 
         total_hosts, rows = 0, {}
         for stream in sorted(self.hub.streams.values(), key=lambda s: s.id):
@@ -692,6 +719,8 @@ class StreamHubApp(App):
                 label = t("↻ retry {n}/{total}", n=stream.retries, total=self.cfg["max_retries"])
             if stream.recording:
                 label = "● " + label
+            if stream.repeat:
+                label += " ⟳"
             title = (f"[{min(stream.current + 1, len(stream.items))}/{len(stream.items)}] "
                      f"{item.title if item else '—'}") if stream.items else "—"
             position = "—"
@@ -759,6 +788,11 @@ class StreamHubApp(App):
             lines.append(t("[bold red]● RECORDING[/bold red] {file} · {size}",
                            file=escape(str(stream.record_file or "")),
                            size=fmt_bytes(stream.record_size())))
+        extras = [t("queue repeats ([b]w[/b])")] if stream.repeat else []
+        if stream.subtitles:
+            extras.append(t("subtitles: {code} ([b]t[/b])", code=stream.subtitles))
+        if extras:
+            lines.append(" · ".join(extras))
         item = stream.item
         if item:
             lines.append(t("Now: [b]{title}[/b]", title=escape(item.title)))
@@ -798,15 +832,18 @@ class StreamHubApp(App):
         if stream.items:
             lines.append("")
             lines.append(t("Queue ([b]i[/b] — manager, [b]b[/b] — save current to ★):"))
-            for index, queued in enumerate(stream.items[:12]):
+            first = max(0, min(stream.current - 3, len(stream.items) - 12))  # keep the cursor visible
+            if first:
+                lines.append(t(" … {n} before", n=first))
+            for index, queued in enumerate(stream.items[first:first + 12], first):
                 mark = ("[bold green]▶[/]" if index == stream.current and stream.state != "finished"
                         else ("[red]✖[/]" if queued.error
                               else ("[blue]✔[/]" if queued.done else "·")))
                 lines.append(f" {mark} {index + 1}. {escape((queued.title or queued.url)[:66])}"
                              + (f" [dim]({fmt_time(queued.duration)})[/dim]"
                                 if queued.duration else ""))
-            if len(stream.items) > 12:
-                lines.append(t(" … {n} more", n=len(stream.items) - 12))
+            if len(stream.items) > first + 12:
+                lines.append(t(" … {n} more", n=len(stream.items) - first - 12))
         lines += ["", t("[b]On the old machine[/b] ([b]c[/b] to copy):"),
                   f"[cyan]{escape(mpv_command(ip, stream.port, stream.id))}[/cyan]"]
         return "\n".join(lines)

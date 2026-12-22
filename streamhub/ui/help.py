@@ -9,6 +9,7 @@ HELP = """[b]Keys[/b]
   [b]r[/b]  restart the current item (fetch fresh links)
   [b]>[/b]  next in queue        [b]<[/b]  previous        [b][[/b] / []][/b]  seek ∓60 s
   [b]R[/b]  record to disk (keeps running even when nobody is watching)
+  [b]t[/b]  subtitles drawn into the picture        [b]w[/b]  repeat the queue
   [b]v[/b]  quality 240p…1080p30 [b]m[/b]  mode copy / x264 / x264+ / audio
   [b]e[/b]  rename the stream    [b]d[/b]  delete the stream
   [b]k[/b]  kick the selected host   [b]Shift+K[/b]  kick every host of the stream
@@ -22,6 +23,8 @@ HELP = """[b]Keys[/b]
   • Every stream lives on one port (8888 by default). If it is taken, the next free one is used.
     [b]http://IP:8888/1[/b] — stream #1, [b]/2[/b] — stream #2, and so on.
   • [b]http://IP:8888/[/b] — web page with every stream (works on a phone, refreshes itself).
+    [b]Watch here[/b] plays a stream right in the browser. With [b]api_token[/b] set, the page is
+    also a remote control: queue, seeking, quality, subtitles, recording.
   • [b]http://IP:8888/playlist.m3u[/b] — all streams, [b]/1.m3u[/b] — one stream
     (double-clicking such a file opens it in VLC / MPC-HC).
   • [b]http://IP:8888/status[/b] and [b]/1/status[/b] — JSON. [b]/metrics[/b] — Prometheus.
@@ -34,6 +37,14 @@ HELP = """[b]Keys[/b]
   [b]x264+[/b]  — same, with a fixed frame size so the player window survives the next video.
   [b]audio[/b]  — audio only: radio, podcasts, music streams (no video decoding at all).
 
+[b]Subtitles[/b]
+  [b]t[/b] switches languages: YouTube captions (translated automatically when needed), an .srt / .ass
+  next to a local movie, or a track inside an .mkv. The text becomes part of the picture, so any
+  player shows it; the price is re-encoding. Languages: [b]subtitle_languages[/b], for example ru,en.
+
+[b]Local files[/b]
+  Paste a path instead of a link. A folder becomes a queue of all videos and music inside it.
+
 [b]Recording[/b]
   [b]R[/b] writes the same encoded stream to a file while people keep watching (one ffmpeg, two
   outputs). Recording keeps a stream alive even with no viewers, so you can start it and walk
@@ -44,9 +55,9 @@ HELP = """[b]Keys[/b]
   request looks automated. StreamHub fights that on its own, but the order that works is:
   [b]1.[/b] A fresh yt-dlp. Distribution packages lag by weeks while YouTube keeps changing.
      Press [b]u[/b] → [b]Own copy[/b]: StreamHub installs a current yt-dlp into its own virtualenv
-     (no sudo) and uses it from then on. Automatic updates: [b]ytdlp_auto_update[/b].
-  [b]2.[/b] A JavaScript runtime: [b]sudo apt install nodejs[/b] (or deno). Without one you get both
-     the bot check and "Requested format is not available".
+     (no sudo, with a JavaScript runtime) and uses it from then on. Automatic updates: [b]ytdlp_auto_update[/b].
+  [b]2.[/b] A JavaScript runtime. [b]Own copy[/b] brings one. Your own works too: node 22 or newer,
+     deno 2.3 or newer. Without one you get "Requested format is not available".
   [b]3.[/b] Fewer requests. Links are fetched only once a player actually connects, calls are
      spaced out ([b]ytdlp_min_interval[/b]) and a refusal is followed by a cooldown
      ([b]botcheck_cooldown[/b]). Documented workarounds ([b]ytdlp_retry_args[/b]) are tried

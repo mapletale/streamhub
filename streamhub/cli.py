@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .config import MODES, QUALITIES, normalise_quality
+from .config import MODES, QUALITIES, normalise_quality, subtitle_codes
 from .config import load as load_config
 from .config import reset as reset_config
 from .i18n import available_languages, detect_language, set_language
@@ -39,7 +39,7 @@ def bootstrap_textual() -> None:
     """
     if os.environ.get("STREAMHUB_BOOT"):
         sys.exit(f"textual still will not import. Remove {VENV_DIR} and try again, "
-                 f"or install StreamHub with: pipx install streamhub-tv")
+                 "or install StreamHub with: pipx install git+https://github.com/mapletale/streamhub")
     python = _venv_python()
     broken = python is not None and subprocess.run(
         [str(python), "-c", "import textual"], capture_output=True).returncode != 0
@@ -64,21 +64,16 @@ def bootstrap_textual() -> None:
 # ───────────────────────────── checks ─────────────────────────────
 
 def missing_tools(cfg: dict) -> list[str]:
-    missing = [name for name in (cfg["ytdlp"], cfg["ffmpeg"], cfg["ffprobe"])
-               if not shutil.which(name)]
-    args = cfg.get("ytdlp_args") or []
-    if "--js-runtimes" in args:
-        index = args.index("--js-runtimes")
-        runtime = str(args[index + 1]).split(":")[0] if index + 1 < len(args) else ""
-        if runtime and not shutil.which(runtime):
-            missing.append(f"{runtime} (required by --js-runtimes in config.json)")
-    return missing
+    """Only what nothing works without. yt-dlp and a JS runtime can be installed from the inside
+    (key u), and local files need neither, so their absence is a warning, not a refusal."""
+    return [name for name in (cfg["ffmpeg"], cfg["ffprobe"]) if not shutil.which(name)]
 
 
 # ───────────────────────────── headless ─────────────────────────────
 
 async def run_headless(cfg: dict, notes: list[str], urls: list[str], quality=None, mode=None,
-                       record: bool = False, stop: asyncio.Event | None = None) -> int:
+                       record: bool = False, stop: asyncio.Event | None = None,
+                       repeat: bool = False, subtitles: str = "") -> int:
     """Run the server with no interface — for systemd, a NAS or a Raspberry Pi."""
     from .hub import Hub
 
@@ -101,10 +96,12 @@ async def run_headless(cfg: dict, notes: list[str], urls: list[str], quality=Non
     if urls:
         stream = hub.new_stream(urls, quality or cfg["default_quality"],
                                 mode or cfg["default_mode"])
+        stream.repeat, stream.subtitles = repeat, subtitles
         stream.recording = record
         await stream.start()
     for stream in list(hub.streams.values()):
-        if cfg["autostart_restored"] and stream.items and stream.state != "finished" or stream.recording and stream.items:
+        if (stream.items and stream.state != "finished"
+                and (cfg["autostart_restored"] or stream.recording)):
             await stream.start(reset_finished=False)
 
     stop = stop or asyncio.Event()
@@ -119,7 +116,8 @@ async def run_headless(cfg: dict, notes: list[str], urls: list[str], quality=Non
             try:
                 await asyncio.wait_for(stop.wait(), 5)
             except asyncio.TimeoutError:
-                await hub.maintain()
+                hub.sample_rates()
+                hub.spawn(hub.maintain())  # may wait for yt-dlp; stopping must not wait for it
     finally:
         log("shutting down")
         await hub.shutdown()
@@ -127,6 +125,20 @@ async def run_headless(cfg: dict, notes: list[str], urls: list[str], quality=Non
 
 
 # ───────────────────────────── entry point ─────────────────────────────
+
+def _port(value: str) -> int:
+    number = int(value)
+    if not 1 <= number <= 65535:
+        raise argparse.ArgumentTypeError("a port is a number from 1 to 65535")
+    return number
+
+
+def _language_code(value: str) -> str:
+    codes = subtitle_codes(value)
+    if not codes:
+        raise argparse.ArgumentTypeError("expected a language code such as ru or en")
+    return codes[0]
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -140,7 +152,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preset", help="use a preset from config.json (presets section)")
     parser.add_argument("--record", action="store_true",
                         help="start recording that stream immediately")
-    parser.add_argument("--port", type=int, help="HTTP port for this run only")
+    parser.add_argument("--repeat", action="store_true",
+                        help="start that stream over when its queue ends")
+    parser.add_argument("--subtitles", metavar="LANG", type=_language_code,
+                        help="draw subtitles in this language into the picture, for example ru")
+    parser.add_argument("--port", type=_port, help="HTTP port for this run only")
     parser.add_argument("--lang", help=f"interface language: {', '.join(available_languages())}")
     parser.add_argument("--headless", action="store_true",
                         help="no interface: just the server (systemd, NAS, Raspberry Pi)")
@@ -170,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg, notes = load_config()
     if args.port:
-        cfg["base_port"] = int(args.port)
+        cfg["run_port"] = args.port  # this run only: saving the settings must not make it permanent
     set_language(detect_language(args.lang or (cfg.get("language") or None)))
 
     quality, mode = args.quality, args.mode
@@ -187,16 +203,22 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print("Not found in PATH: " + ", ".join(missing), file=sys.stderr)
         print("Install them, for example:\n"
-              "  sudo apt install ffmpeg nodejs\n"
-              "  pipx install yt-dlp        # or: python3 -m pip install --user yt-dlp",
+              "  sudo apt install ffmpeg", file=sys.stderr)
+        return 2
+    if not shutil.which(cfg["ytdlp"]):
+        notes.append(f"{cfg['ytdlp']} not found: only local files will play. Press u → 'Own copy', "
+                     "or run: pipx install 'yt-dlp[default]'")
+
+    urls = extract_urls("\n".join(args.urls))
+    if args.urls and not urls:
+        print("Nothing to play: no such file, link or folder with media: " + ", ".join(args.urls),
               file=sys.stderr)
         return 2
 
-    urls = extract_urls("\n".join(args.urls)) or args.urls
-
     if args.headless:
         try:
-            return asyncio.run(run_headless(cfg, notes, urls, quality, mode, args.record))
+            return asyncio.run(run_headless(cfg, notes, urls, quality, mode, args.record,
+                                            repeat=args.repeat, subtitles=args.subtitles or ""))
         except KeyboardInterrupt:
             return 0
 
@@ -210,9 +232,8 @@ def main(argv: list[str] | None = None) -> int:
         bootstrap_textual()
 
     from .ui import StreamHubApp
-    app = StreamHubApp(cfg, notes, urls, quality)
-    if mode:
-        app.cfg["default_mode"] = mode
+    app = StreamHubApp(cfg, notes, urls, quality, mode, record=args.record, repeat=args.repeat,
+                       subtitles=args.subtitles or "")
     try:
         app.run()
     except Exception:

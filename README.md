@@ -30,9 +30,12 @@ every stream from **one HTTP port**. The old machine just opens a URL in VLC, mp
   failures, restarts ffmpeg when it goes silent, and keeps playing when a player disappears.
 - **Pausing a player pauses the server.** When nobody is reading, ffmpeg is held back instead of
   burning CPU and running ahead of the viewer.
+- **Subtitles for players that cannot show any**: YouTube captions (translated automatically when
+  needed), `.srt` files and `.mkv` tracks are drawn into the picture.
+- **Local files too**: paste a path, or a folder — it becomes a queue. Repeat and shuffle included.
 - **Recording to disk** while people watch — one encode, two outputs. Recording keeps a stream
   alive even with no viewers, so you can start it and walk away.
-- **A web page** (works on a phone), a **JSON API**, a **control API** and **Prometheus metrics**.
+- **Watch right in the browser**, or use the web page as a remote control from a phone. Plus a **JSON API**, a **control API** and **Prometheus metrics**.
 - **Headless mode** for systemd, a NAS or a Raspberry Pi — no terminal interface needed.
 - **Fights YouTube's bot check for you**: documented workarounds are tried in order, the winner
   is remembered, requests are rate limited, and yt-dlp can be updated from inside the program.
@@ -41,10 +44,10 @@ every stream from **one HTTP port**. The old machine just opens a URL in VLC, mp
 ## Install
 
 ```bash
-sudo apt install pipx ffmpeg nodejs   # ffmpeg is required; node keeps yt-dlp happy
+sudo apt install pipx ffmpeg          # ffmpeg is the only hard requirement
 pipx ensurepath                       # once, then log out and back in
-pipx install streamhub-tv
-pipx install yt-dlp                   # distribution packages of yt-dlp are usually too old
+pipx install "git+https://github.com/mapletale/streamhub"
+pipx install "yt-dlp[default,deno]"   # with the JavaScript runtime YouTube needs
 streamhub
 ```
 
@@ -112,7 +115,7 @@ running with no viewers, which makes "start it and go to bed" work.
 | `/status`, `/1/status`, `/api/status` | GET | no | JSON snapshot |
 | `/metrics` | GET | no | Prometheus text format |
 | `/api/streams` | POST | yes | create a stream |
-| `/api/streams/<id>/{start,stop,skip,prev,restart,record,seek}` | POST | yes | control it |
+| `/api/streams/<id>/{start,stop,skip,prev,restart,record,seek,add,jump,remove,shuffle,set}` | POST | yes | control it |
 | `/api/streams/<id>` | DELETE | yes | remove it |
 
 Set `api_token` in the settings to enable the write endpoints — the buttons on the web page
@@ -135,6 +138,7 @@ journalctl --user -u streamhub -f
 | **s** start/stop | **S** all streams | **r** restart item | **R** record |
 | **>** next | **<** previous | **[** **]** seek ∓60 s | **i** queue manager |
 | **v** quality | **m** mode | **e** rename | **d** delete |
+| **t** subtitles | **w** repeat queue | | |
 | **k** kick host | **K** kick all | **c** copy mpv line | **y** copy journal |
 | **o** settings | **u** components/updates | **x** reset config | **?** help |
 
@@ -153,9 +157,10 @@ order (keeping whichever one worked).
 What is left for you, in order of effectiveness:
 
 1. **Press `u` → "Own copy of yt-dlp".** Distribution packages lag by weeks; StreamHub installs
-   a current yt-dlp into its own virtualenv without sudo and uses it from then on. Turn on
+   a current yt-dlp together with a JavaScript runtime into its own virtualenv, without sudo. Turn on
    `ytdlp_auto_update` and it stays fresh.
-2. **Install a JavaScript runtime**: `sudo apt install nodejs` (or deno).
+2. **Check the JavaScript runtime** in the same window. "Own copy" brings one; your own has to be
+   node 22+ or deno 2.3+ (Ubuntu's node is often older, and yt-dlp ignores it).
 3. **Add cookies** in the settings (`cookies_from_browser = firefox`, or a `cookies_file`). Use a
    spare account and export from a private window you then close — YouTube rotates the cookies
    of a session you are actively using.

@@ -135,3 +135,55 @@ print("bbbbbbbbbbb\\tTitle two")
     titles = await R.probe_titles(["https://youtu.be/aaaaaaaaaaa",
                                    "https://youtu.be/bbbbbbbbbbb"], cfg)
     assert titles["https://youtu.be/bbbbbbbbbbb"] == "Title two"
+
+
+FAILS_WITH = """
+import os, sys
+open(os.environ["ATTEMPTS"], "a").write("x")
+print({message!r}, file=sys.stderr)
+sys.exit(1)
+"""
+
+
+@pytest.mark.parametrize("message", [
+    "ERROR: [youtube] a: Sign in to confirm your age. This video may be inappropriate",
+    "ERROR: [youtube] a: Private video. Sign in if you've been granted access",
+])
+async def test_hopeless_videos_are_not_retried(cfg, script, tmp_path, monkeypatch, message):
+    """The age gate starts with the same words as the bot check and used to trigger its ladder."""
+    monkeypatch.setenv("ATTEMPTS", str(tmp_path / "n"))
+    cfg.update(ytdlp=script(FAILS_WITH.format(message=message)), ytdlp_args=[])
+    with pytest.raises(R.PermanentError):
+        await R.resolve("https://y/watch?v=eeeeeeeeeee", "480p", cfg)
+    assert (tmp_path / "n").read_text() == "x"
+
+
+def test_temporary_unavailability_is_retried():
+    assert R.is_permanent("ERROR: Video unavailable. This video has been removed by the uploader")
+    assert not R.is_permanent("Video unavailable. This content isn't available, try again later.")
+
+
+async def test_cooldown_does_not_block_the_workarounds(cfg):
+    import asyncio
+    import time
+    R._gate["cooldown"] = time.monotonic() + 30
+    waiting = asyncio.create_task(R.gate(cfg))
+    await asyncio.sleep(0.05)
+    await asyncio.wait_for(R.gate(cfg, respect_cooldown=False), 1)
+    R._gate["cooldown"] = 0.0                       # a workaround helped: nobody waits any longer
+    await asyncio.wait_for(waiting, 3)
+
+
+def test_missing_runtime_is_not_passed_on():
+    assert R.runtime_args(["--js-runtimes", "no-such-runtime", "-v"]) == ["-v"]
+    assert R.runtime_args(["--js-runtimes", "deno:/opt/deno"]) == ["--js-runtimes", "deno:/opt/deno"]
+
+
+async def test_dead_playlist_entries_are_skipped(cfg, script):
+    cfg["ytdlp"] = script("""
+import json
+print(json.dumps({"entries": [{"id": "a" * 11, "title": "[Private video]"},
+                              {"id": "b" * 11, "title": "Fine"}]}))
+""")
+    entries = await R.probe_playlist("https://y/playlist?list=X", cfg, 10)
+    assert [title for _, title in entries] == ["Fine"]

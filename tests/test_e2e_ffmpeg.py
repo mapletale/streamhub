@@ -284,3 +284,102 @@ async def test_watchdog_restarts_a_silent_ffmpeg(hub, long_clip, script, journal
     assert stream.retries >= 1 or stream.state in ("retry", "error")
     watcher.cancel()
     await stream.stop(manual=True)
+
+
+@pytest.mark.parametrize(("mode", "container"), [("transcode", "mkv"), ("auto", "mkv"), ("audio", "mkv"),
+                                                 ("transcode", "ts")])
+async def test_every_recording_is_playable(hub, long_clip, tmp_path, mode, container):
+    """x264 + mkv used to write an empty file while the screen said REC; so did a quote in the path."""
+    folder = tmp_path / "it's a [test], ok: yes"
+    hub.cfg.update(record_dir=str(folder), record_container=container)
+    stream = hub.new_stream([str(long_clip)], "240p", mode, "rec")
+    await stream.set_recording(True)
+    head, received, first = await pull(hub.port, stream.path, 4.0)
+    assert received > 5000 and first == 0x47
+    path = stream.record_file
+    await stream.set_recording(False)
+    assert not stream.message
+    result = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "null", "-"],
+                            capture_output=True, text=True)
+    assert result.returncode == 0 and Path(path).stat().st_size > 10000, result.stderr
+
+
+async def test_failed_recording_is_reported(hub, long_clip, monkeypatch):
+    stream = hub.new_stream([str(long_clip)], "240p", "transcode", "rec")
+    monkeypatch.setattr(stream, "_record_target", lambda item: "/proc/no/such/place.ts")
+    await stream.set_recording(True)
+    await asyncio.sleep(3)
+    assert "recording failed" in stream.message and stream.state == "streaming"
+
+
+@pytest.fixture(scope="session")
+def black_movie(tmp_path_factory) -> Path:
+    """Black picture; subtitles only between seconds 20 and 30, one file beside and one track inside."""
+    folder = tmp_path_factory.mktemp("subs")
+    text = "1\n00:00:20,000 --> 00:00:30,000\nПривет, StreamHub\n"
+    (folder / "inside.srt").write_text(text, encoding="utf-8")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=black:size=640x360:rate=25:d=40",
+                    "-f", "lavfi", "-i", "sine=duration=40", "-i", str(folder / "inside.srt"),
+                    "-map", "0", "-map", "1", "-map", "2", "-metadata:s:s:0", "language=rus",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-c:s", "srt", str(folder / "inside.mkv")], check=True)
+    shutil.copy(folder / "inside.mkv", folder / "beside.mkv")
+    (folder / "beside.ru.srt").write_bytes(text.encode("cp1251"))
+    return folder
+
+
+@pytest.mark.parametrize("name", ["inside", "beside"])
+@pytest.mark.parametrize(("start", "visible"), [(22.0, True), (5.0, False)])
+async def test_subtitles_appear_at_the_right_time(hub, black_movie, tmp_path, name, start, visible):
+    from streamhub.ffmpeg import build_command
+    from streamhub.resolve import resolve_local
+    from streamhub.subtitles import prepare
+    movie = black_movie / f"{name}.mkv"
+    text = await prepare(str(movie), "ru", hub.cfg)
+    assert text
+    command = build_command(hub.cfg, [], await resolve_local(movie, hub.cfg), "480p", False, start, 0,
+                            "transcode", None, text)
+    out = tmp_path / "out.ts"
+    result = subprocess.run([*command[:-1], "-t", "2", str(out)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    frame = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-frames:v", "1", "-f", "rawvideo",
+                            "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+    assert (max(frame) > 150) is visible
+
+
+async def test_quote_in_the_cache_path(hub, black_movie, tmp_path):
+    from streamhub.ffmpeg import build_command
+    from streamhub.resolve import resolve_local
+    odd = tmp_path / "it's [a], b; c: d.srt"
+    shutil.copy(black_movie / "inside.srt", odd)
+    movie = await resolve_local(black_movie / "inside.mkv", hub.cfg)
+    command = build_command(hub.cfg, [], movie, "480p", False, 0, 0, "fixed", None, str(odd))
+    result = subprocess.run([*command[:-1], "-t", "1", str(tmp_path / "o.ts")],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+async def test_position_continues_after_a_seek(hub, long_clip):
+    """The timestamp offset between two runs must not leak into the position."""
+    stream = hub.new_stream([str(long_clip)], "480p", "auto", "seek")
+    await asyncio.sleep(0.4)
+    await stream.start()
+    watcher = asyncio.ensure_future(pull(hub.port, stream.path, 9.0))
+    await asyncio.sleep(3)
+    before = stream.items[0].position
+    await stream.seek(15)
+    await asyncio.sleep(2.5)
+    assert before + 15 <= stream.items[0].position < before + 23
+    watcher.cancel()
+
+
+async def test_direct_link_is_identified(hub, long_clip, script):
+    """yt-dlp says nothing about the codecs of a plain file; it used to be re-encoded and "silent"."""
+    from streamhub.resolve import resolve
+    hub.cfg["ytdlp"] = script(f"""
+import json
+print(json.dumps({{"title": "clip", "url": {str(long_clip)!r}, "ext": "mp4"}}))
+""")
+    result = await resolve("https://example.com/clip.mp4", "480p", hub.cfg)
+    assert result.vcodec == "h264" and result.height == 360 and result.acodec == "aac"
+    assert 38 < result.duration < 42
